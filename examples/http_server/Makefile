@@ -1,24 +1,49 @@
 .RECIPEPREFIX := >
 
-OBJDIR     := .
-AMALG_DIR  := ../amalgamated
-MAKE     := make
-cc := gcc
+
+SRCDIR  := ../../src
+LIBPH8  := $(SRCDIR)/libph8.a
+OBJDIR  := .
+TARGET  := httpd
+
+CC      := gcc
+OPT     := -O2
+
+# Every .c file in this directory is a part of httpd
+SOURCES := $(wildcard *.c)
+OBJECTS := $(SOURCES:%.c=$(OBJDIR)/%.o)
+DEPS    := $(OBJECTS:.o=.d)
 
 
-CFLAGS  := -Wall -Wextra -O2  -MMD -MP -DPH7_ENABLE_THREADS=0 -DPH7_ENABLE_MATH_FUNC=1 -I../../src -I../../src/cygwin -I../../src/httpd
+CPPFLAGS := -DPH7_ENABLE_THREADS=0 -DPH7_ENABLE_MATH_FUNC=1 -I$(SRCDIR) -I$(SRCDIR)/cygwin -I$(SRCDIR)/httpd
+CFLAGS   := -Wall -Wextra $(OPT) -MMD -MP
 
-AMALG_OBJ := $(AMALG_DIR)/amalgam.o
+LDFLAGS  :=
+LDLIBS   := -lm
 
-httpd: main.o $(AMALG_OBJ)
->$(CC) $(CFLAGS) $^ -lm -o $@
+.PHONY: all lib clean distclean
 
-# FORCE forces 'make' in amalgamated/
-$(AMALG_DIR)/amalgam.o: FORCE
->$(MAKE) -C $(AMALG_DIR) amalgam.o
+all: $(TARGET)
 
-.PHONY: FORCE
-FORCE:
+$(TARGET): $(OBJECTS) $(LIBPH8)
+>$(CC) $(LDFLAGS) $(OBJECTS) $(LIBPH8) $(LDLIBS) -o $@
+
+$(OBJDIR)/%.o: %.c | $(OBJDIR)
+>$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(LIBPH8):
+>$(MAKE) -C $(SRCDIR)
+
+lib:
+>$(MAKE) -C $(SRCDIR)
+
+$(OBJDIR):
+>mkdir -p $@
 
 clean:
->rm -f *.[od]
+>rm -f $(OBJECTS) $(DEPS) $(TARGET) $(TARGET).exe
+
+distclean: clean
+>$(MAKE) -C $(SRCDIR) clean
+
+-include $(DEPS)
