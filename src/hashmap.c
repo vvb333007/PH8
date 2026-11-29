@@ -1301,7 +1301,7 @@ PH7_PRIVATE sxi32 PH7_HashmapCreateSuper(ph7_vm *pVm) {
   };
   ph7_hashmap *pMap;
   ph7_value *pObj;
-  SyString *pFile;
+  SyString sFile;
   sxi32 rc;
   sxu32 n;
   /* Allocate a new hashmap for the $GLOBALS array */
@@ -1339,16 +1339,15 @@ PH7_PRIVATE sxi32 PH7_HashmapCreateSuper(ph7_vm *pVm) {
     /* Release the value now it have been installed */
     ph7_release_value(pVm, pSuper);
   }
-  /* Set some $_SERVER entries */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
   /*
    * 'SCRIPT_FILENAME'
-   * The absolute pathname of the currently executing script.
+   * The pathname of the main script (not of an included file).
    */
-  ph7_vm_config(pVm, PH7_VM_CONFIG_SERVER_ATTR,
-                "SCRIPT_FILENAME",
-                pFile ? pFile->zString : ":Memory:",
-                pFile ? pFile->nByte : sizeof(":Memory:") - 1);
+  if (SXRET_OK != PH7_VmMainFileName(pVm, &sFile)) {
+    /* Compiled from memory: ph7_compile(), ph7_compile_v2() */
+    SyStringInitFromBuf(&sFile, ":Memory:", sizeof(":Memory:") - 1);
+  }
+  ph7_vm_config(pVm, PH7_VM_CONFIG_SERVER_ATTR, "SCRIPT_FILENAME", sFile.zString, (int)sFile.nByte);
   /* All done,all super-global are installed now */
   return SXRET_OK;
 }

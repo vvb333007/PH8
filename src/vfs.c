@@ -2739,7 +2739,7 @@ static ph7_int64 StreamReadLine(io_private *pDev, const char **pzData, ph7_int64
  * This function return a handle on success. Otherwise null.
  */
 PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream, const char *zFile,
-                                       int iFlags, int use_include, ph7_value *pResource, int bPushInclude, int *pNew) {
+                                       int iFlags, int use_include, ph7_value *pResource) {
   void *pHandle = 0; /* cc warning */
   SyString sFile;
   int rc;
@@ -2772,10 +2772,6 @@ PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream
         /* Try to open the file */
         rc = pStream->xOpen((const char *)SyBlobData(&sWorker), iFlags, pResource, &pHandle);
         if (rc == PH7_OK) {
-          //if (bPushInclude) { // BUG: adding a path two times, results in broken __FILE__ after any include/require
-            /* Mark as included */
-          //  PH7_VmPushFilePath(pVm, (const char *)SyBlobData(&sWorker), SyBlobLength(&sWorker), FALSE, pNew);
-          //}
           break;
         }
         /* Reset the working buffer */
@@ -2793,11 +2789,7 @@ PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream
     /* IO error */
     return 0;
   }
-
-  if (bPushInclude) {
-    /* Mark as included */
-    PH7_VmPushFilePath(pVm, sFile.zString, sFile.nByte, FALSE, pNew);
-  }
+  /* Note: include/require register the file themselves (PH7_VmRegisterFile()) */
 
   /* Return the file handle */
   return pHandle;
@@ -3428,7 +3420,7 @@ static int PH7_builtin_readfile(ph7_context *pCtx, int nArg, ph7_value **apArg) 
   }
   /* Try to open the file in read-only mode */
   pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY,
-                                 use_include, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+                                 use_include, nArg > 2 ? apArg[2] : 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3505,7 +3497,7 @@ static int PH7_builtin_file_get_contents(ph7_context *pCtx, int nArg, ph7_value 
     use_include = ph7_value_to_bool(apArg[1]);
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3622,7 +3614,7 @@ static int PH7_builtin_file_put_contents(ph7_context *pCtx, int nArg, ph7_value 
     }
   }
   pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, iOpenFlags, use_include,
-                                 nArg > 3 ? apArg[3] : 0, FALSE, FALSE);
+                                 nArg > 3 ? apArg[3] : 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3723,7 +3715,7 @@ static int PH7_builtin_file(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Try to open the file in read-only mode */
-  pDev->pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+  pDev->pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0);
   if (pDev->pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3812,7 +3804,7 @@ static int PH7_builtin_copy(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Try to open the source file in a read-only mode */
-  pIn = PH7_StreamOpenHandle(pCtx->pVm, pSin, zFile, PH7_IO_OPEN_RDONLY, FALSE, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+  pIn = PH7_StreamOpenHandle(pCtx->pVm, pSin, zFile, PH7_IO_OPEN_RDONLY, FALSE, nArg > 2 ? apArg[2] : 0);
   if (pIn == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening source: '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3838,7 +3830,7 @@ static int PH7_builtin_copy(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   }
   /* Try to open the destination file in a read-write mode */
   pOut = PH7_StreamOpenHandle(pCtx->pVm, pSout, zFile,
-                              PH7_IO_OPEN_CREATE | PH7_IO_OPEN_TRUNC | PH7_IO_OPEN_RDWR, FALSE, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+                              PH7_IO_OPEN_CREATE | PH7_IO_OPEN_TRUNC | PH7_IO_OPEN_RDWR, FALSE, nArg > 2 ? apArg[2] : 0);
   if (pOut == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening destination: '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4595,7 +4587,7 @@ static int PH7_builtin_fopen(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   iOpenFlags = StrModeToFlags(pCtx, zMode, imLen);
   /* Try to get a handle */
   pDev->pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zUri, iOpenFlags,
-                                       nArg > 2 ? ph7_value_to_bool(apArg[2]) : FALSE, pResource, FALSE, 0);
+                                       nArg > 2 ? ph7_value_to_bool(apArg[2]) : FALSE, pResource);
   if (pDev->pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zUri);
     ph7_result_bool(pCtx, 0);
@@ -4707,7 +4699,7 @@ static int PH7_builtin_md5_file(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     raw_output = ph7_value_to_bool(apArg[1]);
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4777,7 +4769,7 @@ static int PH7_builtin_sha1_file(ph7_context *pCtx, int nArg, ph7_value **apArg)
     raw_output = ph7_value_to_bool(apArg[1]);
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4847,7 +4839,7 @@ static int PH7_builtin_parse_ini_file(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4969,7 +4961,7 @@ static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     /* FALL THROUGH */
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);

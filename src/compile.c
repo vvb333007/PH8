@@ -129,17 +129,17 @@ static int GenStateIsCTInclude(const SyString *pName) {
 /* Resolve the path relative to the file being compiled (like C's #include "...") */
 static char *CtResolvePath(ph7_gen_state *pGen, const SyString *pRel) {
   ph7_vm *pVm = pGen->pVm;
-  SyString *pCur = (SyString *)SySetPeek(&pVm->aFiles);
+  SyString sCur;   /* File being compiled: the includer */
   SyBlob sPath;
   char *zRes;
 
   SyBlobInit(&sPath, &pVm->sAllocator);
-  if (pRel->zString[0] != '/' && pCur && pCur->nByte > 0) {
-    sxu32 n = pCur->nByte;
-    while (n > 0 && pCur->zString[n - 1] != '/') {
+  if (pRel->zString[0] != '/' && SXRET_OK == PH7_VmFileName(pVm, pGen->nFileIdx, &sCur)) {
+    sxu32 n = sCur.nByte;
+    while (n > 0 && sCur.zString[n - 1] != '/') {
       n--;
     }
-    SyBlobAppend(&sPath, pCur->zString, n); /* directory part, with trailing '/' */
+    SyBlobAppend(&sPath, sCur.zString, n); /* directory part, with trailing '/' */
   }
   SyBlobAppend(&sPath, pRel->zString, pRel->nByte);
   zRes = SyMemBackendStrDup(&pVm->sAllocator, (const char *)SyBlobData(&sPath), SyBlobLength(&sPath));
@@ -452,6 +452,72 @@ static sxi32 GenStateInstallLiteral(ph7_gen_state *pGen, ph7_value *pObj, sxu32 
   return SXRET_OK;
 }
 /*
+ * Find or create the string literal holding a source file path and return its
+ * index in pVm->aLitObj. This index is what VmInstr.nFileIdx, VmFrame.nFileIdx and
+ * pVm->aIncluded store: a file is identified by its literal, no other copy of the
+ * path exists in the VM.
+ *
+ * The path is an ordinary string literal, exactly like 'Hello' in $a = 'Hello';
+ * and is shared through hLiteral: including the same file twice (or having a string
+ * literal with the same text) does not create a second copy.
+ *
+ * Works both at compile time and at run time (include/require): hLiteral lives as
+ * long as the VM does. Reports nothing, the caller decides how to complain:
+ *   SXRET_OK      *pFileIdx is set
+ *   SXERR_EMPTY   NULL or empty path, *pFileIdx = 0 ("unknown file")
+ *   SXERR_MEM     out of memory,      *pFileIdx = 0
+ *   SXERR_ORANGE  index does not fit into 16 bits (VmInstr limit), *pFileIdx = 0
+ */
+PH7_PRIVATE sxi32 PH7_GenFileLiteral(ph7_gen_state *pGen, const SyString *pPath, sxu16 *pFileIdx) {
+  ph7_value *pObj;
+  sxu32 nIdx;
+
+  *pFileIdx = PH7_LITPOOL_NULL;
+
+  if (pPath == NULL || pPath->nByte < 1) {
+    return SXERR_EMPTY;
+  }
+
+  if (SXRET_OK != GenStateFindLiteral(pGen, pPath, &nIdx)) {
+    /* First time seen: create a new string literal */
+    pObj = PH7_ReserveConstObj(pGen->pVm, &nIdx);
+    if (pObj == NULL) {
+      return SXERR_MEM;
+    }
+    PH7_MemObjInitFromString(pGen->pVm, pObj, pPath);
+    GenStateInstallLiteral(pGen, pObj, nIdx);
+  }
+
+  if (nIdx > SXU16_HIGH) {
+    /* The literal table has grown past what a VmInstr can address */
+    return SXERR_ORANGE;
+  }
+
+  *pFileIdx = (sxu16)nIdx;
+  return SXRET_OK;
+}
+/*
+ * Compile time: make pPath the "current file" of the code generator. Every
+ * instruction emitted from now on carries its literal index (VmInstr.nFileIdx).
+ * Used by `compile` / `compile_once`; whole scripts get their index from
+ * PH7_CompileScript()'s caller.
+ * Return the previous file index, so the caller can restore it when the file is done.
+ */
+static sxu16 GenStateSetFile(ph7_gen_state *pGen, const SyString *pPath, sxu32 nLine) {
+  sxu16 nPrevIdx = pGen->nFileIdx;
+  sxu16 nFileIdx;
+  sxi32 rc;
+
+  rc = PH7_GenFileLiteral(pGen, pPath, &nFileIdx);
+  if (rc == SXERR_MEM) {
+    PH7_GenCompileOOM(pGen);
+  } else if (rc == SXERR_ORANGE) {
+    PH7_GenCompileError(pGen, E_ERROR, nLine, "Too many literals: no room left for the file name '%z'", pPath);
+  }
+  pGen->nFileIdx = nFileIdx;
+  return nPrevIdx;
+}
+/*
  * Reserve a room for a numeric constant [i.e: 64-bit integer or real number]
  * in the constant table.
  */
@@ -509,22 +575,19 @@ static sxi32 PH7_CompileNumLiteral(ph7_gen_state *pGen, sxi32 iCompileFlag) {
     if (nRet != SXRET_OK) {
       PH7_GenCompileError(pGen, E_WARNING, pGen->pIn->nLine,"Invalid numeric literal, value truncated");
     }
-#if 1
+
     if (iValue == 0) {
       pObj = SySetAt(&pGen->pVm->aLitObj, nIdx = PH7_LITPOOL_ZERO); // 3 - is the int(0) in literals pool
     } else if (iValue == 1) {
       pObj = SySetAt(&pGen->pVm->aLitObj, nIdx = PH7_LITPOOL_ONE); // 4 - is the int(1) in literals pool
     } else
-#endif
+
       pObj = GenStateInstallNumLiteral(&(*pGen), &nIdx);
     if (pObj == 0) {
       SXUNUSED(iCompileFlag); /* cc warning */
       return SXERR_ABORT;
     }
     PH7_MemObjInitFromInt(pGen->pVm, pObj, iValue);
-#if DISASM
-    printf(".integer %d = %lld\n",nIdx, (signed long long)iValue);
-#endif
   } else {
     /* Real number */
     ph7_value *pObj;
@@ -537,10 +600,6 @@ static sxi32 PH7_CompileNumLiteral(ph7_gen_state *pGen, sxi32 iCompileFlag) {
     }
     PH7_MemObjInitFromString(pGen->pVm, pObj, &pToken->sData);
     PH7_MemObjToReal(pObj);
-#if DISASM
-    printf(".real %d = %f\n",nIdx, pObj->rVal);
-#endif
-
   }
   /* Emit the load constant instruction */
   PH7_VmEmitInstr(pGen->pVm, PH7_OP_LOADC, 0, nIdx, 0, 0, pGen);
@@ -649,9 +708,6 @@ PH7_PRIVATE sxi32 PH7_CompileSimpleString(ph7_gen_state *pGen, sxi32 iCompileFla
 
 
   /* Install in the literal table */
-#if DISASM
-  printf(".string %d = '%.*s'\n",nIdx, pStr->nByte,pStr->zString);
-#endif
   GenStateInstallLiteral(pGen, pObj, nIdx);
 
   /* Node successfully compiled */
@@ -1560,10 +1616,6 @@ PH7_PRIVATE sxi32 PH7_CompileLangConstruct(ph7_gen_state *pGen, sxi32 iCompileFl
       }
       PH7_MemObjInitFromString(pGen->pVm, pObj, pName);
       /* Install in the literal table */
-#if DISASM
-      printf(".string %d = '%.*s'\n",nIdx, pName->nByte,pName->zString);
-#endif
-
       GenStateInstallLiteral(&(*pGen), pObj, nIdx);
     }
     /* Emit the call instruction */
@@ -2034,7 +2086,8 @@ static sxi32 GenStateLoadLiteral(ph7_gen_state *pGen) {
     PH7_MemObjInitFromString(pGen->pVm, pObj, &sNamespace);
     PH7_VmEmitInstr(pGen->pVm, PH7_OP_LOADC, 0, nIdx, 0, 0, pGen);
     return SXRET_OK;
-  } else if ((pStr->nByte == sizeof("__FUNCTION__") - 1 && SyMemcmp(pStr->zString, "__FUNCTION__", sizeof("__FUNCTION__") - 1) == 0) || (pStr->nByte == sizeof("__METHOD__") - 1 && SyMemcmp(pStr->zString, "__METHOD__", sizeof("__METHOD__") - 1) == 0)) {
+  } else if ((pStr->nByte == sizeof("__FUNCTION__") - 1 && SyMemcmp(pStr->zString, "__FUNCTION__", sizeof("__FUNCTION__") - 1) == 0) || 
+             (pStr->nByte == sizeof("__METHOD__") - 1 && SyMemcmp(pStr->zString, "__METHOD__", sizeof("__METHOD__") - 1) == 0)) {
     GenBlock *pBlock = pGen->pCurrent;
     /* TICKET 1433-004: __FUNCTION__/__METHOD__ constants must be resolved at compile time,not run time */
     while (pBlock && (pBlock->iFlags & GEN_BLOCK_FUNC) == 0) {
@@ -2075,9 +2128,6 @@ static sxi32 GenStateLoadLiteral(ph7_gen_state *pGen) {
       return SXERR_ABORT;
     }
     PH7_MemObjInitFromString(pGen->pVm, pObj, &pToken->sData);
-#if DISASM
-  printf(".string %d = '%.*s'\n",nIdx, pToken->sData.nByte,pToken->sData.zString);
-#endif
     GenStateInstallLiteral(&(*pGen), pObj, nIdx);
   }
   /* Emit the load constant instruction */
@@ -2287,9 +2337,9 @@ static sxi32 PH7_CompileConstant(ph7_gen_state *pGen) {
 
   /* Dump disassembly if required */
   if (pGen->pVm->bListing && pGen->xErr) {
-    SyProcFormat(pGen->xErr, pGen->pErrData, ".section const %.*s\n",pName->nByte, pName->zString);
-    VmByteCodeDump(pConsCode, pGen->xErr, pGen->pErrData);
-    SyProcFormat(pGen->xErr, pGen->pErrData, ".ends\n\n");
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".const %.*s\r\n",pName->nByte, pName->zString);
+    VmByteCodeDump(pGen->pVm, pConsCode, pGen->xErr, pGen->pErrData);
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".end\r\n\r\n");
   }
 
   PH7_VmSetByteCodeContainer(pGen->pVm, pInstrContainer);
@@ -3888,8 +3938,8 @@ static sxi32 PH7_CompileStatic(ph7_gen_state *pGen) {
     /* Disassemble if required */
     if (pGen->pVm->bListing && pGen->xErr) {
       SyProcFormat(pGen->xErr, pGen->pErrData, ".section static %.*s\n",pName->nByte, pName->zString);
-      VmByteCodeDump(&sStatic.aByteCode, pGen->xErr, pGen->pErrData);
-      SyProcFormat(pGen->xErr, pGen->pErrData, ".ends\n\n");
+      VmByteCodeDump(pGen->pVm, &sStatic.aByteCode, pGen->xErr, pGen->pErrData);
+      SyProcFormat(pGen->xErr, pGen->pErrData, ".end\n\n");
     }
 
     /* Restore default bytecode container */
@@ -4347,9 +4397,9 @@ static sxi32 GenStateProcessArgValue(ph7_gen_state *pGen, ph7_vm_func_arg *pArg,
 
   /* Dump microcode for a default function argument */
   if (pGen->pVm->bListing && pGen->xErr) {
-    SyProcFormat(pGen->xErr, pGen->pErrData, ".section @defarg %.*s\n", pArg->sName.nByte, pArg->sName.zString);
-    VmByteCodeDump(&pArg->aByteCode, pGen->xErr, pGen->pErrData);
-    SyProcFormat(pGen->xErr, pGen->pErrData, ".ends\n\n");
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".default-arg \"%.*s\"\r\n", pArg->sName.nByte, pArg->sName.zString);
+    VmByteCodeDump(pGen->pVm, &pArg->aByteCode, pGen->xErr, pGen->pErrData);
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".end\r\n\r\n");
   }
 
   PH7_VmSetByteCodeContainer(pGen->pVm, pInstrContainer);
@@ -4750,7 +4800,7 @@ choose_memobj:
     pIn++; /* Jump the dollar sign */
     /* Copy argument name */
     if (pGen->pVm->bListing && pGen->xErr) {
-      SyProcFormat(pGen->xErr, pGen->pErrData, ".arg \"$%.*s\" ;  function argument\n", pIn->sData.nByte, pIn->sData.zString);
+      SyProcFormat(pGen->xErr, pGen->pErrData, "; \"$%.*s\" function argument\n", pIn->sData.nByte, pIn->sData.zString);
     }
 
     zDup = SyMemBackendStrDup(&pGen->pVm->sAllocator, SyStringData(&pIn->sData), SyStringLength(&pIn->sData));
@@ -4940,9 +4990,9 @@ static sxi32 GenStateCompileFuncBody(
 
   /* Dump function body */
   if (pGen->pVm->bListing && pGen->xErr) {
-    SyProcFormat(pGen->xErr, pGen->pErrData, ".section .text.%.*s\n", pFunc->sName.nByte, pFunc->sName.zString);
-    VmByteCodeDump(&pFunc->aByteCode, pGen->xErr, pGen->pErrData);
-    SyProcFormat(pGen->xErr, pGen->pErrData, ".ends\n\n");
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".function %.*s()\r\n", pFunc->sName.nByte, pFunc->sName.zString);
+    VmByteCodeDump(pGen->pVm, &pFunc->aByteCode, pGen->xErr, pGen->pErrData);
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".end\r\n\r\n");
   }
 
 
@@ -5018,9 +5068,9 @@ static sxi32 GenStateCompileFunc(
   /* Initialize the function state */
   PH7_VmInitFuncState(pGen->pVm, pFunc, zName, pName->nByte, iFlags, 0);
 
-  if (pGen->pVm->bListing && pGen->xErr) {
-    SyProcFormat(pGen->xErr, pGen->pErrData, "@function \"%.*s\"\n", pName->nByte, pName->zString);
-  }
+//  if (pGen->pVm->bListing && pGen->xErr) {
+//    SyProcFormat(pGen->xErr, pGen->pErrData, "@function \"%.*s\"\n", pName->nByte, pName->zString);
+//  }
 
   if (pGen->pIn < pEnd) {
     /* Collect function arguments */
@@ -5235,9 +5285,9 @@ err:
     return SXERR_ABORT;
   }
 
-  if (pGen->pVm->bListing && pGen->xErr) {
-    SyProcFormat(pGen->xErr, pGen->pErrData, "@end\n");
-  }
+//  if (pGen->pVm->bListing && pGen->xErr) {
+//    SyProcFormat(pGen->xErr, pGen->pErrData, "@end\n");
+//  }
 
   if (ppFunc) {
     *ppFunc = pFunc;
@@ -5479,6 +5529,13 @@ loop:
     }
   }
   PH7_VmEmitInstr(pGen->pVm, PH7_OP_DONE, 1, 0, 0, 0, pGen);
+
+  if (pGen->pVm->bListing && pGen->xErr) {
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".const %z::%z\r\n", &pClass->sName, pName);
+    VmByteCodeDump(pGen->pVm, &pCons->aByteCode, pGen->xErr, pGen->pErrData);
+    SyProcFormat(pGen->xErr, pGen->pErrData, ".end\r\n\r\n");
+  }
+
   PH7_VmSetByteCodeContainer(pGen->pVm, pInstrContainer);
   if (rc == SXERR_ABORT) {
     return SXERR_ABORT;
@@ -5860,6 +5917,7 @@ err:
 
   if (doBody) {
     /* Compile method body */
+
     rc = GenStateCompileFuncBody(&(*pGen), &pMeth->sFunc);
     if (rc == SXERR_ABORT) {
       return SXERR_ABORT;
@@ -8650,10 +8708,8 @@ static void CtStripTags(SyString *pS) {
 
 /* Compile `compile` and `compile_once` language constructs
  *
- * TODO: generate c string literal object and obtain its index
-  if (SXRET_OK != GenStateFindLiteral(&(*pGen), zPath, &nIdx))
-    pObj = PH7_ReserveConstObj(pGen->pVm, &nIdx);
-  This required for future extensions: embedding filename index into bytecode for referencing (e.g. from exceptions)
+ * The file name is installed as a string literal (GenStateSetFile()) and its index is
+ * embedded into every instruction generated from the included text (VmInstr.nFileIdx)
  */
 static sxi32 PH7_CompileCTInclude(ph7_gen_state *pGen) {
   ph7_vm *pVm = pGen->pVm;
@@ -8664,7 +8720,8 @@ static sxi32 PH7_CompileCTInclude(ph7_gen_state *pGen) {
   SyBlob sSrc;
   SySet sTok;
   char *zPath;
-  sxu32 nLen, nFilesBefore;
+  sxu32 nLen;
+  sxu16 nPrevFileIdx;
   sxi32 rc;
 
 
@@ -8691,21 +8748,17 @@ static sxi32 PH7_CompileCTInclude(ph7_gen_state *pGen) {
   SyStringInitFromBuf(&sPath, zPath, nLen);
   SyBlobInit(&sSrc, &pVm->sAllocator);
 
-  nFilesBefore = SySetUsed(&pVm->aFiles);
-
-
   rc = CtReadFile(pVm, zPath, nLen, &sSrc);
   if (rc != SXRET_OK) {
-    while (SySetUsed(&pVm->aFiles) > nFilesBefore) { (void)SySetPop(&pVm->aFiles); }
     SyBlobRelease(&sSrc);
     if (!bOwned) { SyMemBackendFree(&pVm->sAllocator, zPath); }
     rc = PH7_GenCompileError(pGen, E_ERROR, nLine, "compile: cannot read '%z'", &sPath);
     return rc == SXERR_ABORT ? SXERR_ABORT : SXRET_OK;
   }
-  if (SySetUsed(&pVm->aFiles) == nFilesBefore) {
-
-    SySetPut(&pVm->aFiles, (const void *)&sPath);       /* for error messages */
-  }
+  /* Instructions generated from the included text belong to the included file,
+   * so do compile errors and relative paths of nested `compile` directives
+   */
+  nPrevFileIdx = GenStateSetFile(pGen, &sPath, nLine);
 
   SyStringInitFromBuf(&sScript, SyBlobData(&sSrc), SyBlobLength(&sSrc));
   CtStripTags(&sScript);
@@ -8743,11 +8796,8 @@ static sxi32 PH7_CompileCTInclude(ph7_gen_state *pGen) {
   }
 
   SySetRelease(&sTok);
-
-  while (SySetUsed(&pVm->aFiles) > nFilesBefore) {
-
-    (void)SySetPop(&pVm->aFiles);
-  }
+  /* Back to the includer */
+  pGen->nFileIdx = nPrevFileIdx;
 
   SyBlobRelease(&sSrc);
   if (!bOwned) { SyMemBackendFree(&pVm->sAllocator, zPath); }
@@ -8939,7 +8989,8 @@ static sxi32 PH7_CompilePHP(
 PH7_PRIVATE sxi32 PH7_CompileScript(
   ph7_vm *pVm,       /* Generate PH7 byte-codes for this Virtual Machine */
   SyString *pScript, /* Script to compile */
-  sxi32 iFlags       /* Compile flags */
+  sxi32 iFlags,      /* Compile flags */
+  sxu16 nFileIdx     /* File the script comes from: literal index (PH7_GenFileLiteral()), 0 == unknown */
 ) {
   SySet aPhpToken, aRawToken;
   ph7_gen_state *pCodeGen;
@@ -8948,6 +8999,7 @@ PH7_PRIVATE sxi32 PH7_CompileScript(
   sxi32 nRawObj;
   int is_expr;
   ph7_ns_state sSavedNs; /* Namespace state of the file which is being compiled, if any */
+  sxu16 nPrevFileIdx;    /* File index of the outer compilation, restored on exit */
   sxi32 rc;
   if (pScript->nByte < 1) {
     /* Nothing to compile */
@@ -8980,6 +9032,14 @@ PH7_PRIVATE sxi32 PH7_CompileScript(
     PH7_TokenizeRawText(pScript->zString, pScript->nByte, &aRawToken);
   }
   pCodeGen = &pVm->sCodeGen;
+  /* Every instruction of this script belongs to nFileIdx:
+   *   main script         - registered by ProcessScript() (api.c)
+   *   include/require     - registered by VmExecIncludedFile()
+   *   eval(), assert()    - file of the instruction which called them
+   *   builtin chunk       - 0, "unknown file"
+   */
+  nPrevFileIdx = pCodeGen->nFileIdx;
+  pCodeGen->nFileIdx = nFileIdx;
   /* A file starts in the global namespace and its imported names do not outlive it */
   GenStateEnterNamespaceScope(pCodeGen, &sSavedNs);
   /* Process high-level tokens */
@@ -9051,6 +9111,7 @@ PH7_PRIVATE sxi32 PH7_CompileScript(
 
 cleanup:
   GenStateLeaveNamespaceScope(pCodeGen, &sSavedNs);
+  pCodeGen->nFileIdx = nPrevFileIdx;
   SySetRelease(&aRawToken);
   SySetRelease(&aPhpToken);
   return rc;
@@ -9131,16 +9192,15 @@ PH7_PRIVATE sxi32 PH7_ResetCodeGenerator(
 PH7_PRIVATE sxi32 PH7_GenCompileError(ph7_gen_state *pGen, sxi32 nErrType, sxu32 nLine, const char *zFormat, ...) {
   SyBlob *pWorker = &pGen->sErrBuf;
   const char *zErr = "[E]";
-  SyString *pFile;
+  SyString sFile;
   va_list ap;
   sxi32 rc;
   /* Reset the working buffer */
   SyBlobReset(pWorker);
-  /* Peek the processed file path if available */
-  pFile = (SyString *)SySetPeek(&pGen->pVm->aFiles);
-  if (pFile && pGen->xErr) {
+  /* File being compiled, if known */
+  if (pGen->xErr && SXRET_OK == PH7_VmFileName(pGen->pVm, pGen->nFileIdx, &sFile)) {
     /* Append file name */
-    SyBlobAppend(pWorker, pFile->zString, pFile->nByte);
+    SyBlobAppend(pWorker, sFile.zString, sFile.nByte);
     SyBlobAppend(pWorker, (const void *)": ", sizeof(": ") - 1);
   }
 

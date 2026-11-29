@@ -685,6 +685,7 @@ static sxi32 ProcessScript(
   const char *zFilePath /* File path if script come from a file. NULL otherwise */
 ) {
   ph7_vm *pVm;
+  sxu16 nFileIdx = PH7_LITPOOL_NULL; /* Script file: literal index, 0 == not a file */
   int rc;
   /* Allocate a new virtual machine */
   pVm = (ph7_vm *)SyMemBackendPoolAlloc(&pEngine->sAllocator, sizeof(ph7_vm));
@@ -710,13 +711,15 @@ static sxi32 ProcessScript(
     return PH7_VM_ERR;
   }
   if (zFilePath) {
-    /* Push processed file path */
-    PH7_VmPushFilePath(pVm, zFilePath, -1, TRUE, 0);
+    SyString sPath;
+    /* Register the script file: its literal index goes into every compiled instruction */
+    SyStringInitFromBuf(&sPath, zFilePath, SyStrlen(zFilePath));
+    PH7_VmRegisterFile(pVm, &sPath, &nFileIdx, 0);
   }
   /* Reset the error message consumer */
   SyBlobReset(&pEngine->xConf.sErrConsumer);
   /* Compile the script */
-  PH7_CompileScript(pVm, &(*pScript), iFlags);
+  PH7_CompileScript(pVm, &(*pScript), iFlags, nFileIdx);
   if (pVm->sCodeGen.nErr > 0 || pVm == 0) {
     sxu32 nErr = pVm->sCodeGen.nErr;
     /* Compilation error or null ppVm pointer,release this VM */
