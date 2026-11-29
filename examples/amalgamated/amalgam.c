@@ -6,7 +6,7 @@
 #include "../../src/ph7.h"
 #include "../../src/ph7int.h"
 
-#ifdef __CYGWIN__
+#if defined (__CYGWIN__) || defined(__linux__)
 /* thin layer emulating FreeRTOS calls on CYGWIN */
 #include "../../src/cygwin/freertos_shim.c"
 #endif
