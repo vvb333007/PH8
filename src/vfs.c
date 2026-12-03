@@ -2280,11 +2280,12 @@ struct io_private {
   /* Unbuffered IO */
   SyBlob sBuffer; /* Working buffer */
   sxu32 nOfft;    /* Current read offset */
-  sxu32 iMagic;   /* Sanity check to avoid misuse */
 };
-#define IO_PRIVATE_MAGIC 0xFEAC14
-/* Make sure we are dealing with a valid io_private instance */
-#define IO_PRIVATE_INVALID(IO) (IO == 0 || IO->iMagic != IO_PRIVATE_MAGIC)
+/* Resource types (ph7_resource magic). io_private lives in the resource user data */
+#define IO_FILE_MAGIC 0xFEAC14 /* fopen() handle */
+#define IO_DIR_MAGIC  0xFEAC15 /* opendir() handle */
+/* ph7_value_to_resource_data() returned NULL: not a handle of the expected type, or a closed one */
+#define IO_PRIVATE_INVALID(IO) ((IO) == 0)
 /* Forward declaration */
 static void ResetIOPrivate(io_private *pDev);
 /*
@@ -2311,7 +2312,7 @@ static int PH7_builtin_ftruncate(ph7_context *pCtx, int nArg, ph7_value **apArg)
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2369,7 +2370,7 @@ static int PH7_builtin_fseek(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2424,7 +2425,7 @@ static int PH7_builtin_ftell(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2467,7 +2468,7 @@ static int PH7_builtin_rewind(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2514,7 +2515,7 @@ static int PH7_builtin_fflush(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2557,7 +2558,7 @@ static int PH7_builtin_feof(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2739,7 +2740,7 @@ static ph7_int64 StreamReadLine(io_private *pDev, const char **pzData, ph7_int64
  * This function return a handle on success. Otherwise null.
  */
 PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream, const char *zFile,
-                                       int iFlags, int use_include, ph7_value *pResource, int bPushInclude, int *pNew) {
+                                       int iFlags, int use_include, ph7_value *pResource) {
   void *pHandle = 0; /* cc warning */
   SyString sFile;
   int rc;
@@ -2772,10 +2773,6 @@ PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream
         /* Try to open the file */
         rc = pStream->xOpen((const char *)SyBlobData(&sWorker), iFlags, pResource, &pHandle);
         if (rc == PH7_OK) {
-          //if (bPushInclude) { // BUG: adding a path two times, results in broken __FILE__ after any include/require
-            /* Mark as included */
-          //  PH7_VmPushFilePath(pVm, (const char *)SyBlobData(&sWorker), SyBlobLength(&sWorker), FALSE, pNew);
-          //}
           break;
         }
         /* Reset the working buffer */
@@ -2793,11 +2790,7 @@ PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream
     /* IO error */
     return 0;
   }
-
-  if (bPushInclude) {
-    /* Mark as included */
-    PH7_VmPushFilePath(pVm, sFile.zString, sFile.nByte, FALSE, pNew);
-  }
+  /* Note: include/require register the file themselves (PH7_VmRegisterFile()) */
 
   /* Return the file handle */
   return pHandle;
@@ -2857,7 +2850,7 @@ static int PH7_builtin_fgetc(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2914,7 +2907,7 @@ static int PH7_builtin_fgets(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -2971,7 +2964,7 @@ static int PH7_builtin_fread(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -3051,7 +3044,7 @@ static int PH7_builtin_fgetcsv(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -3155,7 +3148,7 @@ static int PH7_builtin_fgetss(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -3214,7 +3207,7 @@ static int PH7_builtin_readdir(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_DIR_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -3259,7 +3252,7 @@ static int PH7_builtin_rewinddir(ph7_context *pCtx, int nArg, ph7_value **apArg)
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_DIR_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -3283,6 +3276,7 @@ static int PH7_builtin_rewinddir(ph7_context *pCtx, int nArg, ph7_value **apArg)
 /* Forward declaration */
 static void InitIOPrivate(ph7_vm *pVm, const ph7_io_stream *pStream, io_private *pOut);
 static void ReleaseIOPrivate(ph7_context *pCtx, io_private *pDev);
+static void IODirDestroy(ph7_vm *pVm, ph7_resource *pRes);
 /*
  * void closedir(resource $dir_handle)
  *   Close directory handle.
@@ -3302,7 +3296,7 @@ static int PH7_builtin_closedir(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_DIR_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -3319,11 +3313,10 @@ static int PH7_builtin_closedir(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  /* Perform the requested operation */
-  pStream->xCloseDir(pDev->pHandle);
-  /* Release the private stucture */
-  ReleaseIOPrivate(pCtx, pDev);
-  PH7_MemObjRelease(apArg[0]);
+  /* Close the directory now (IODirDestroy()). The resource itself lives
+   * until the last variable holding it is gone.
+   */
+  ph7_resource_close(pCtx->pVm, ph7_value_to_resource(apArg[0]));
   return PH7_OK;
 }
 /*
@@ -3339,6 +3332,7 @@ static int PH7_builtin_closedir(ph7_context *pCtx, int nArg, ph7_value **apArg) 
  */
 static int PH7_builtin_opendir(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   const ph7_io_stream *pStream;
+  ph7_resource *pRes;
   const char *zPath;
   io_private *pDev;
   int iLen, rc;
@@ -3365,24 +3359,26 @@ static int PH7_builtin_opendir(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  /* Allocate a new IO private instance */
-  pDev = (io_private *)ph7_context_alloc_chunk(pCtx, sizeof(io_private), TRUE, FALSE);
-  if (pDev == 0) {
+  /* Allocate a new directory handle resource */
+  pRes = ph7_resource_new(pCtx->pVm, sizeof(io_private), IO_DIR_MAGIC, IODirDestroy);
+  if (pRes == 0) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "PH7 is running out of memory");
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
+  pDev = (io_private *)ph7_resource_blob(pRes);
   /* Initialize the structure */
   InitIOPrivate(pCtx->pVm, pStream, pDev);
   /* Open the target directory */
   rc = pStream->xOpenDir(zPath, nArg > 1 ? apArg[1] : 0, &pDev->pHandle);
   if (rc != PH7_OK) {
-    /* IO error,return FALSE */
-    ReleaseIOPrivate(pCtx, pDev);
+    /* IO error,return FALSE. pHandle is not valid: make sure the destructor does not close it */
+    pDev->pHandle = 0;
+    ph7_resource_release(pCtx->pVm, pRes);
     ph7_result_bool(pCtx, 0);
   } else {
-    /* Return the handle as a resource */
-    ph7_result_resource(pCtx, pDev);
+    /* Return the handle as a resource (the result takes our reference) */
+    ph7_result_resource(pCtx, pRes);
   }
   return PH7_OK;
 }
@@ -3428,7 +3424,7 @@ static int PH7_builtin_readfile(ph7_context *pCtx, int nArg, ph7_value **apArg) 
   }
   /* Try to open the file in read-only mode */
   pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY,
-                                 use_include, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+                                 use_include, nArg > 2 ? apArg[2] : 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3505,7 +3501,7 @@ static int PH7_builtin_file_get_contents(ph7_context *pCtx, int nArg, ph7_value 
     use_include = ph7_value_to_bool(apArg[1]);
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3622,7 +3618,7 @@ static int PH7_builtin_file_put_contents(ph7_context *pCtx, int nArg, ph7_value 
     }
   }
   pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, iOpenFlags, use_include,
-                                 nArg > 3 ? apArg[3] : 0, FALSE, FALSE);
+                                 nArg > 3 ? apArg[3] : 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3723,7 +3719,7 @@ static int PH7_builtin_file(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Try to open the file in read-only mode */
-  pDev->pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+  pDev->pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, use_include, nArg > 2 ? apArg[2] : 0);
   if (pDev->pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3812,7 +3808,7 @@ static int PH7_builtin_copy(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Try to open the source file in a read-only mode */
-  pIn = PH7_StreamOpenHandle(pCtx->pVm, pSin, zFile, PH7_IO_OPEN_RDONLY, FALSE, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+  pIn = PH7_StreamOpenHandle(pCtx->pVm, pSin, zFile, PH7_IO_OPEN_RDONLY, FALSE, nArg > 2 ? apArg[2] : 0);
   if (pIn == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening source: '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3838,7 +3834,7 @@ static int PH7_builtin_copy(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   }
   /* Try to open the destination file in a read-write mode */
   pOut = PH7_StreamOpenHandle(pCtx->pVm, pSout, zFile,
-                              PH7_IO_OPEN_CREATE | PH7_IO_OPEN_TRUNC | PH7_IO_OPEN_RDWR, FALSE, nArg > 2 ? apArg[2] : 0, FALSE, 0);
+                              PH7_IO_OPEN_CREATE | PH7_IO_OPEN_TRUNC | PH7_IO_OPEN_RDWR, FALSE, nArg > 2 ? apArg[2] : 0);
   if (pOut == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening destination: '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -3887,7 +3883,7 @@ static int PH7_builtin_fstat(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /* Expecting an IO handle */
@@ -3947,7 +3943,7 @@ static int PH7_builtin_fwrite(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /* Expecting an IO handle */
@@ -4015,7 +4011,7 @@ static int PH7_builtin_flock(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -4063,7 +4059,7 @@ static int PH7_builtin_fpassthru(ph7_context *pCtx, int nArg, ph7_value **apArg)
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -4182,7 +4178,7 @@ static int PH7_builtin_fputcsv(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -4278,7 +4274,7 @@ static int PH7_builtin_fprintf(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -4337,7 +4333,7 @@ static int PH7_builtin_vfprintf(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -4502,17 +4498,42 @@ static void InitIOPrivate(ph7_vm *pVm, const ph7_io_stream *pStream, io_private 
   pOut->pStream = pStream;
   SyBlobInit(&pOut->sBuffer, &pVm->sAllocator);
   pOut->nOfft = 0;
-  /* Set the magic number */
-  pOut->iMagic = IO_PRIVATE_MAGIC;
 }
 /*
- * Release the IO private structure.
+ * Release an IO private structure allocated by ph7_context_alloc_chunk() (file() only:
+ * handles returned to the script are resources, see IOFileDestroy()).
  */
 static void ReleaseIOPrivate(ph7_context *pCtx, io_private *pDev) {
   SyBlobRelease(&pDev->sBuffer);
-  pDev->iMagic = 0x2126; /* Invalid magic number so we can detetct misuse */
   /* Release the whole structure */
   ph7_context_free_chunk(pCtx, pDev);
+}
+/*
+ * Destructor of a file handle resource (IO_FILE_MAGIC): fclose() or the last
+ * reference dropped. The memory is released by the caller.
+ */
+static void IOFileDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  io_private *pDev = (io_private *)ph7_resource_blob(pRes);
+  SXUNUSED(pVm);
+  if (pDev->pStream && pDev->pHandle) {
+    PH7_StreamCloseHandle(pDev->pStream, pDev->pHandle);
+    pDev->pHandle = 0;
+//    fprintf(stderr,"IOFileDestroy()\r\n");
+  }
+  SyBlobRelease(&pDev->sBuffer);
+}
+/*
+ * Destructor of a directory handle resource (IO_DIR_MAGIC): closedir() or the last
+ * reference dropped.
+ */
+static void IODirDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  io_private *pDev = (io_private *)ph7_resource_blob(pRes);
+  SXUNUSED(pVm);
+  if (pDev->pStream && pDev->pStream->xCloseDir && pDev->pHandle) {
+    pDev->pStream->xCloseDir(pDev->pHandle);
+    pDev->pHandle = 0;
+  }
+  SyBlobRelease(&pDev->sBuffer);
 }
 /*
  * Reset the IO private structure.
@@ -4547,6 +4568,7 @@ static int PH7_builtin_fopen(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   const ph7_io_stream *pStream;
   const char *zUri, *zMode;
   ph7_value *pResource;
+  ph7_resource *pRes;
   io_private *pDev;
   int iLen, imLen;
   int iOpenFlags;
@@ -4573,13 +4595,14 @@ static int PH7_builtin_fopen(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  /* Allocate a new IO private instance */
-  pDev = (io_private *)ph7_context_alloc_chunk(pCtx, sizeof(io_private), TRUE, FALSE);
-  if (pDev == 0) {
+  /* Allocate a new file handle resource */
+  pRes = ph7_resource_new(pCtx->pVm, sizeof(io_private), IO_FILE_MAGIC, IOFileDestroy);
+  if (pRes == 0) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "PH7 is running out of memory");
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
+  pDev = (io_private *)ph7_resource_blob(pRes);
   pResource = 0;
   if (nArg > 3) {
     pResource = apArg[3];
@@ -4595,15 +4618,16 @@ static int PH7_builtin_fopen(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   iOpenFlags = StrModeToFlags(pCtx, zMode, imLen);
   /* Try to get a handle */
   pDev->pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zUri, iOpenFlags,
-                                       nArg > 2 ? ph7_value_to_bool(apArg[2]) : FALSE, pResource, FALSE, 0);
+                                       nArg > 2 ? ph7_value_to_bool(apArg[2]) : FALSE, pResource);
   if (pDev->pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zUri);
     ph7_result_bool(pCtx, 0);
-    ph7_context_free_chunk(pCtx, pDev);
+    /* pHandle is NULL: the destructor has nothing to close */
+    ph7_resource_release(pCtx->pVm, pRes);
     return PH7_OK;
   }
-  /* All done,return the io_private instance as a resource */
-  ph7_result_resource(pCtx, pDev);
+  /* All done,return the handle (the result takes our reference) */
+  ph7_result_resource(pCtx, pRes);
   return PH7_OK;
 }
 /*
@@ -4617,6 +4641,7 @@ static int PH7_builtin_fopen(ph7_context *pCtx, int nArg, ph7_value **apArg) {
  */
 static int PH7_builtin_fclose(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   const ph7_io_stream *pStream;
+  ph7_resource *pRes;
   io_private *pDev;
   ph7_vm *pVm;
   if (nArg < 1 || !ph7_value_is_resource(apArg[0])) {
@@ -4626,7 +4651,7 @@ static int PH7_builtin_fclose(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return PH7_OK;
   }
   /* Extract our private data */
-  pDev = (io_private *)ph7_value_to_resource(apArg[0]);
+  pDev = (io_private *)ph7_value_to_resource_data(apArg[0], IO_FILE_MAGIC);
   /* Make sure we are dealing with a valid io_private instance */
   if (IO_PRIVATE_INVALID(pDev)) {
     /*Expecting an IO handle */
@@ -4645,14 +4670,13 @@ static int PH7_builtin_fclose(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   }
   /* Point to the VM that own this context */
   pVm = pCtx->pVm;
+  pRes = ph7_value_to_resource(apArg[0]);
   /* TICKET 1433-62: Keep the STDIN/STDOUT/STDERR handles open */
-  if (pDev != pVm->pStdin && pDev != pVm->pStdout && pDev != pVm->pStderr) {
-    /* Perform the requested operation */
-    PH7_StreamCloseHandle(pStream, pDev->pHandle);
-    /* Release the IO private structure */
-    ReleaseIOPrivate(pCtx, pDev);
-    /* Invalidate the resource handle */
-    ph7_value_release(apArg[0]);
+  if (pRes != pVm->pStdin && pRes != pVm->pStdout && pRes != pVm->pStderr) {
+    /* Close the stream now (IOFileDestroy()). The resource itself lives until
+     * the last variable holding it is gone: other copies see a closed handle.
+     */
+    ph7_resource_close(pVm, pRes);
   }
   /* Return TRUE */
   ph7_result_bool(pCtx, 1);
@@ -4707,7 +4731,7 @@ static int PH7_builtin_md5_file(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     raw_output = ph7_value_to_bool(apArg[1]);
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4777,7 +4801,7 @@ static int PH7_builtin_sha1_file(ph7_context *pCtx, int nArg, ph7_value **apArg)
     raw_output = ph7_value_to_bool(apArg[1]);
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4847,7 +4871,7 @@ static int PH7_builtin_parse_ini_file(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
@@ -4895,6 +4919,61 @@ struct zip_raw_data {
 #define ZIP_RAW_DATA_MEMBUF 2 /* ZIP raw data stored in a dynamically
                                * allocated memory chunk.
                  */
+/* Resource types (ph7_resource magic) */
+#define ZIP_ARCHIVE_MAGIC 0x5A495041 /* zip_open(): SyArchive followed by zip_raw_data */
+#define ZIP_ENTRY_MAGIC   0x5A495045 /* zip_read(): zip_entry_ref */
+/*
+ * User data of a ZIP entry resource. The entry lives inside the archive, so the
+ * entry resource holds a reference to the archive resource: the archive memory
+ * stays valid as long as an entry exists. After zip_close() the archive is closed
+ * and its entries are refused (see ZipEntryFromValue()).
+ */
+typedef struct zip_entry_ref zip_entry_ref;
+struct zip_entry_ref {
+  ph7_resource *pArchive; /* Archive resource (one reference held) */
+  SyArchiveEntry *pEntry; /* Entry inside the archive */
+};
+/*
+ * Destructor of a ZIP archive resource: zip_close() or the last reference dropped.
+ */
+static void ZipArchiveDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  SyArchive *pArchive = (SyArchive *)ph7_resource_blob(pRes);
+  zip_raw_data *pRaw = (zip_raw_data *)&pArchive[1];
+  SXUNUSED(pVm);
+  SyArchiveRelease(pArchive);
+  if (pRaw->iType == ZIP_RAW_DATA_MEMBUF) {
+    SyBlobRelease(&pRaw->raw.sBlob);
+  } else if (pRaw->iType == ZIP_RAW_DATA_MMAPED) {
+    const ph7_vfs *pVfs = pRaw->raw.mmap.pVfs;
+    if (pVfs->xUnmap) {
+      /* Unmap the memory view */
+      pVfs->xUnmap(pRaw->raw.mmap.pMap, pRaw->raw.mmap.nSize);
+    }
+  }
+  pRaw->iType = 0;
+}
+/*
+ * Destructor of a ZIP entry resource: drop the reference to the archive.
+ */
+static void ZipEntryDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  zip_entry_ref *pRef = (zip_entry_ref *)ph7_resource_blob(pRes);
+  ph7_resource_release(pVm, pRef->pArchive);
+}
+/*
+ * Return the ZIP entry held by pValue, or NULL if pValue is not a ZIP entry or if its
+ * archive was closed by zip_close().
+ */
+static SyArchiveEntry *ZipEntryFromValue(ph7_value *pValue) {
+  zip_entry_ref *pRef;
+  pRef = (zip_entry_ref *)ph7_value_to_resource_data(pValue, ZIP_ENTRY_MAGIC);
+  if (pRef == 0) {
+    return 0;
+  }
+  if (ph7_resource_is_closed(pRef->pArchive)) {
+    return 0;
+  }
+  return pRef->pEntry;
+}
                               /*
   * mixed zip_open(string $filename)
   *  Opens a new zip archive for reading.
@@ -4906,6 +4985,7 @@ struct zip_raw_data {
   */
 static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   const ph7_io_stream *pStream;
+  ph7_resource *pRes;
   SyArchive *pArchive;
   zip_raw_data *pRaw;
   const char *zFile;
@@ -4928,13 +5008,16 @@ static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  /* Create an in-memory archive */
-  pArchive = (SyArchive *)ph7_context_alloc_chunk(pCtx, sizeof(SyArchive) + sizeof(zip_raw_data), TRUE, FALSE);
-  if (pArchive == 0) {
+  /* Create an in-memory archive. The raw data type stays 0 (nothing to release)
+   * until the archive is extracted.
+   */
+  pRes = ph7_resource_new(pCtx->pVm, sizeof(SyArchive) + sizeof(zip_raw_data), ZIP_ARCHIVE_MAGIC, ZipArchiveDestroy);
+  if (pRes == 0) {
     ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "PH7 is running out of memory");
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
+  pArchive = (SyArchive *)ph7_resource_blob(pRes);
   pRaw = (zip_raw_data *)&pArchive[1];
   /* Initialize the archive */
   SyArchiveInit(pArchive, &pCtx->pVm->sAllocator, 0, 0);
@@ -4954,8 +5037,8 @@ static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) 
           if (pVfs->xUnmap) {
             pVfs->xUnmap(pRaw->raw.mmap.pMap, pRaw->raw.mmap.nSize);
           }
-          /* Release the allocated chunk */
-          ph7_context_free_chunk(pCtx, pArchive);
+          /* Release the archive (raw data type is still 0: nothing else to release) */
+          ph7_resource_release(pCtx->pVm, pRes);
           /* Something goes wrong with this ZIP archive,return FALSE */
           ph7_result_bool(pCtx, 0);
           return PH7_OK;
@@ -4969,10 +5052,11 @@ static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     /* FALL THROUGH */
   }
   /* Try to open the file in read-only mode */
-  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0, FALSE, 0);
+  pHandle = PH7_StreamOpenHandle(pCtx->pVm, pStream, zFile, PH7_IO_OPEN_RDONLY, FALSE, 0);
   if (pHandle == 0) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_ERR, "IO error while opening '%s'", zFile);
     ph7_result_bool(pCtx, 0);
+    ph7_resource_release(pCtx->pVm, pRes);
     return PH7_OK;
   }
   pContents = &pRaw->raw.sBlob;
@@ -4989,10 +5073,8 @@ static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) 
   /* Close the stream */
   PH7_StreamCloseHandle(pStream, pHandle);
   if (rc != SXRET_OK) {
-    /* Release the working buffer */
-    SyBlobRelease(pContents);
-    /* Release the allocated chunk */
-    ph7_context_free_chunk(pCtx, pArchive);
+    /* Release the archive and the working buffer (ZIP_RAW_DATA_MEMBUF) */
+    ph7_resource_release(pCtx->pVm, pRes);
     /* Something goes wrong with this ZIP archive,return FALSE */
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
@@ -5000,8 +5082,8 @@ static int PH7_builtin_zip_open(ph7_context *pCtx, int nArg, ph7_value **apArg) 
 success:
   /* Reset the loop cursor */
   SyArchiveResetLoopCursor(pArchive);
-  /* Return the in-memory archive as a resource handle */
-  ph7_result_resource(pCtx, pArchive);
+  /* Return the in-memory archive as a resource handle (the result takes our reference) */
+  ph7_result_resource(pCtx, pRes);
   return PH7_OK;
 }
 /*
@@ -5015,33 +5097,22 @@ success:
   */
 static int PH7_builtin_zip_close(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   SyArchive *pArchive;
-  zip_raw_data *pRaw;
   if (nArg < 1 || !ph7_value_is_resource(apArg[0])) {
     /* Missing/Invalid arguments */
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive");
     return PH7_OK;
   }
   /* Point to the in-memory archive */
-  pArchive = (SyArchive *)ph7_value_to_resource(apArg[0]);
+  pArchive = (SyArchive *)ph7_value_to_resource_data(apArg[0], ZIP_ARCHIVE_MAGIC);
   /* Make sure we are dealing with a valid ZIP archive */
   if (SXARCH_INVALID(pArchive)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive");
     return PH7_OK;
   }
-  /* Release the archive */
-  SyArchiveRelease(pArchive);
-  pRaw = (zip_raw_data *)&pArchive[1];
-  if (pRaw->iType == ZIP_RAW_DATA_MEMBUF) {
-    SyBlobRelease(&pRaw->raw.sBlob);
-  } else {
-    const ph7_vfs *pVfs = pRaw->raw.mmap.pVfs;
-    if (pVfs->xUnmap) {
-      /* Unmap the memory view */
-      pVfs->xUnmap(pRaw->raw.mmap.pMap, pRaw->raw.mmap.nSize);
-    }
-  }
-  /* Release the memory chunk */
-  ph7_context_free_chunk(pCtx, pArchive);
+  /* Release the archive now (ZipArchiveDestroy()). The resource itself lives until
+   * the last variable or entry holding it is gone.
+   */
+  ph7_resource_close(pCtx->pVm, ph7_value_to_resource(apArg[0]));
   return PH7_OK;
 }
 /*
@@ -5056,6 +5127,8 @@ static int PH7_builtin_zip_close(ph7_context *pCtx, int nArg, ph7_value **apArg)
   */
 static int PH7_builtin_zip_read(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   SyArchiveEntry *pNext = 0; /* cc warning */
+  zip_entry_ref *pRef;
+  ph7_resource *pRes;
   SyArchive *pArchive;
   sxi32 rc;
   if (nArg < 1 || !ph7_value_is_resource(apArg[0])) {
@@ -5066,7 +5139,7 @@ static int PH7_builtin_zip_read(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     return PH7_OK;
   }
   /* Point to the in-memory archive */
-  pArchive = (SyArchive *)ph7_value_to_resource(apArg[0]);
+  pArchive = (SyArchive *)ph7_value_to_resource_data(apArg[0], ZIP_ARCHIVE_MAGIC);
   /* Make sure we are dealing with a valid ZIP archive */
   if (SXARCH_INVALID(pArchive)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive");
@@ -5080,10 +5153,21 @@ static int PH7_builtin_zip_read(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     /* No more entries in the central directory,return FALSE */
     ph7_result_bool(pCtx, 0);
   } else {
-    /* Return as a resource handle */
-    ph7_result_resource(pCtx, pNext);
     /* Point to the ZIP raw data */
     pNext->pUserData = (void *)&pArchive[1];
+    /* Wrap the entry in a resource which keeps the archive alive */
+    pRes = ph7_resource_new(pCtx->pVm, sizeof(zip_entry_ref), ZIP_ENTRY_MAGIC, ZipEntryDestroy);
+    if (pRes == 0) {
+      ph7_context_throw_error(pCtx, PH7_CTX_ERR, "PH7 is running out of memory");
+      ph7_result_bool(pCtx, 0);
+      return PH7_OK;
+    }
+    pRef = (zip_entry_ref *)ph7_resource_blob(pRes);
+    pRef->pArchive = ph7_value_to_resource(apArg[0]);
+    ph7_resource_ref(pRef->pArchive);
+    pRef->pEntry = pNext;
+    /* Return as a resource handle (the result takes our reference) */
+    ph7_result_resource(pCtx, pRes);
   }
   return PH7_OK;
 }
@@ -5112,7 +5196,7 @@ static int PH7_builtin_zip_entry_open(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Point to the in-memory archive */
-  pArchive = (SyArchive *)ph7_value_to_resource(apArg[0]);
+  pArchive = (SyArchive *)ph7_value_to_resource_data(apArg[0], ZIP_ARCHIVE_MAGIC);
   /* Make sure we are dealing with a valid ZIP archive */
   if (SXARCH_INVALID(pArchive)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive");
@@ -5121,7 +5205,7 @@ static int PH7_builtin_zip_entry_open(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[1]);
+  pEntry = ZipEntryFromValue(apArg[1]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5151,7 +5235,7 @@ static int PH7_builtin_zip_entry_close(ph7_context *pCtx, int nArg, ph7_value **
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5184,7 +5268,7 @@ static int PH7_builtin_zip_entry_name(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5215,7 +5299,7 @@ static int PH7_builtin_zip_entry_filesize(ph7_context *pCtx, int nArg, ph7_value
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5245,7 +5329,7 @@ static int PH7_builtin_zip_entry_compressedsize(ph7_context *pCtx, int nArg, ph7
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5281,7 +5365,7 @@ static int PH7_builtin_zip_entry_read(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5340,7 +5424,7 @@ static int PH7_builtin_zip_entry_reset_read_cursor(ph7_context *pCtx, int nArg, 
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5372,7 +5456,7 @@ static int PH7_builtin_zip_entry_compressionmethod(ph7_context *pCtx, int nArg, 
     return PH7_OK;
   }
   /* Make sure we are dealing with a valid ZIP archive entry */
-  pEntry = (SyArchiveEntry *)ph7_value_to_resource(apArg[0]);
+  pEntry = ZipEntryFromValue(apArg[0]);
   if (SXARCH_ENTRY_INVALID(pEntry)) {
     ph7_context_throw_error(pCtx, PH7_CTX_ERR, "Expecting a ZIP archive entry");
     /* return FALSE */
@@ -5829,22 +5913,26 @@ PH7_PRIVATE sxi32 PH7_RegisterIORoutine(ph7_vm *pVm) {
 /*
  * Export the STDIN handle.
  */
-PH7_PRIVATE void *PH7_ExportStdin(ph7_vm *pVm) {
+PH7_PRIVATE ph7_resource *PH7_ExportStdin(ph7_vm *pVm) {
 #ifndef PH7_DISABLE_BUILTIN_FUNC
 #ifndef PH7_DISABLE_DISK_IO
   if (pVm->pStdin == 0) {
+    ph7_resource *pRes;
     io_private *pIn;
-    /* Allocate an IO private instance */
-    pIn = (io_private *)SyMemBackendAlloc(&pVm->sAllocator, sizeof(io_private));
-    if (pIn == 0) {
+    /* Allocate a file handle resource. No destructor: the STDIN stream is never closed.
+     * The VM keeps the reference returned by ph7_resource_new() for the whole run.
+     */
+    pRes = ph7_resource_new(pVm, sizeof(io_private), IO_FILE_MAGIC, 0);
+    if (pRes == 0) {
       return 0;
     }
+    pIn = (io_private *)ph7_resource_blob(pRes);
     InitIOPrivate(pVm, &sPHP_Stream, pIn);
     /* Initialize the handle */
     pIn->pHandle = PHPStreamDataInit(pVm, PH7_IO_STREAM_STDIN);
     /* Install the STDIN stream */
-    pVm->pStdin = pIn;
-    return pIn;
+    pVm->pStdin = pRes;
+    return pRes;
   } else {
     /* NULL or STDIN */
     return pVm->pStdin;
@@ -5860,22 +5948,26 @@ PH7_PRIVATE void *PH7_ExportStdin(ph7_vm *pVm) {
 /*
  * Export the STDOUT handle.
  */
-PH7_PRIVATE void *PH7_ExportStdout(ph7_vm *pVm) {
+PH7_PRIVATE ph7_resource *PH7_ExportStdout(ph7_vm *pVm) {
 #ifndef PH7_DISABLE_BUILTIN_FUNC
 #ifndef PH7_DISABLE_DISK_IO
   if (pVm->pStdout == 0) {
+    ph7_resource *pRes;
     io_private *pOut;
-    /* Allocate an IO private instance */
-    pOut = (io_private *)SyMemBackendAlloc(&pVm->sAllocator, sizeof(io_private));
-    if (pOut == 0) {
+    /* Allocate a file handle resource. No destructor: the STDOUT stream is never closed.
+     * The VM keeps the reference returned by ph7_resource_new() for the whole run.
+     */
+    pRes = ph7_resource_new(pVm, sizeof(io_private), IO_FILE_MAGIC, 0);
+    if (pRes == 0) {
       return 0;
     }
+    pOut = (io_private *)ph7_resource_blob(pRes);
     InitIOPrivate(pVm, &sPHP_Stream, pOut);
     /* Initialize the handle */
     pOut->pHandle = PHPStreamDataInit(pVm, PH7_IO_STREAM_STDOUT);
     /* Install the STDOUT stream */
-    pVm->pStdout = pOut;
-    return pOut;
+    pVm->pStdout = pRes;
+    return pRes;
   } else {
     /* NULL or STDOUT */
     return pVm->pStdout;
@@ -5891,22 +5983,26 @@ PH7_PRIVATE void *PH7_ExportStdout(ph7_vm *pVm) {
 /*
  * Export the STDERR handle.
  */
-PH7_PRIVATE void *PH7_ExportStderr(ph7_vm *pVm) {
+PH7_PRIVATE ph7_resource *PH7_ExportStderr(ph7_vm *pVm) {
 #ifndef PH7_DISABLE_BUILTIN_FUNC
 #ifndef PH7_DISABLE_DISK_IO
   if (pVm->pStderr == 0) {
+    ph7_resource *pRes;
     io_private *pErr;
-    /* Allocate an IO private instance */
-    pErr = (io_private *)SyMemBackendAlloc(&pVm->sAllocator, sizeof(io_private));
-    if (pErr == 0) {
+    /* Allocate a file handle resource. No destructor: the STDERR stream is never closed.
+     * The VM keeps the reference returned by ph7_resource_new() for the whole run.
+     */
+    pRes = ph7_resource_new(pVm, sizeof(io_private), IO_FILE_MAGIC, 0);
+    if (pRes == 0) {
       return 0;
     }
+    pErr = (io_private *)ph7_resource_blob(pRes);
     InitIOPrivate(pVm, &sPHP_Stream, pErr);
     /* Initialize the handle */
     pErr->pHandle = PHPStreamDataInit(pVm, PH7_IO_STREAM_STDERR);
     /* Install the STDERR stream */
-    pVm->pStderr = pErr;
-    return pErr;
+    pVm->pStderr = pRes;
+    return pRes;
   } else {
     /* NULL or STDERR */
     return pVm->pStderr;

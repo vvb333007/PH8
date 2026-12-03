@@ -685,6 +685,7 @@ static sxi32 ProcessScript(
   const char *zFilePath /* File path if script come from a file. NULL otherwise */
 ) {
   ph7_vm *pVm;
+  sxu16 nFileIdx = PH7_LITPOOL_NULL; /* Script file: literal index, 0 == not a file */
   int rc;
   /* Allocate a new virtual machine */
   pVm = (ph7_vm *)SyMemBackendPoolAlloc(&pEngine->sAllocator, sizeof(ph7_vm));
@@ -710,13 +711,15 @@ static sxi32 ProcessScript(
     return PH7_VM_ERR;
   }
   if (zFilePath) {
-    /* Push processed file path */
-    PH7_VmPushFilePath(pVm, zFilePath, -1, TRUE, 0);
+    SyString sPath;
+    /* Register the script file: its literal index goes into every compiled instruction */
+    SyStringInitFromBuf(&sPath, zFilePath, SyStrlen(zFilePath));
+    PH7_VmRegisterFile(pVm, &sPath, &nFileIdx, 0);
   }
   /* Reset the error message consumer */
   SyBlobReset(&pEngine->xConf.sErrConsumer);
   /* Compile the script */
-  PH7_CompileScript(pVm, &(*pScript), iFlags);
+  PH7_CompileScript(pVm, &(*pScript), iFlags, nFileIdx);
   if (pVm->sCodeGen.nErr > 0 || pVm == 0) {
     sxu32 nErr = pVm->sCodeGen.nErr;
     /* Compilation error or null ppVm pointer,release this VM */
@@ -963,8 +966,10 @@ int ph7_vm_exec(ph7_vm *pVm, int *pExitStatus) {
     *pExitStatus = pVm->iExitStatus;
   }
 
-  /* If there are class instances still left after GC, force removal and destructor calling */
-  PH7_VmPurgeClassInstances(pVm);
+  /* If there are class instances still left after GC, force removal and destructor calling 
+   * Destroy all the resources which survived
+   */
+  PH7_VmPurgeRefcounted(pVm);
 
 #if PH7_ENABLE_THREADS
   /* Leave VM mutex */
@@ -1428,16 +1433,29 @@ const char *ph7_value_to_string(ph7_value *pValue, int *pLen) {
 }
 /*
  * [CAPIREF: ph7_value_to_resource()]
- * TODO: we have to keep a resource type somewhere in this memobj.
- * The SQLite3 code already hit this problem: it uses two different types of resources. It uses extra fields
- * to distinguish between these two
+ * Return the resource held by pValue (no new reference is taken) or NULL if pValue
+ * is not a resource.
  */
-void *ph7_value_to_resource(ph7_value *pValue) {
+ph7_resource *ph7_value_to_resource(ph7_value *pValue) {
   if ((pValue->iFlags & MEMOBJ_RES) == 0) {
     /* Not a resource,return NULL */
     return 0;
   }
-  return pValue->x.pOther;
+  return (ph7_resource *)pValue->x.pOther;
+}
+/*
+ * [CAPIREF: ph7_value_to_resource_data()]
+ * Shortcut for ph7_resource_data(ph7_value_to_resource(pValue), iMagic):
+ * return the user data of the resource held by pValue, or NULL if pValue is not a
+ * resource, is a resource of another type or is a closed resource.
+ */
+void *ph7_value_to_resource_data(ph7_value *pValue, sxu32 iMagic) {
+  ph7_resource *pRes;
+  pRes = ph7_value_to_resource(pValue);
+  if (pRes == 0) {
+    return 0;
+  }
+  return ph7_resource_data(pRes, iMagic);
 }
 /*
  * [CAPIREF: ph7_value_compare()]
@@ -1535,8 +1553,8 @@ int ph7_result_value(ph7_context *pCtx, ph7_value *pValue) {
  * [CAPIREF: ph7_result_resource()]
  * Please refer to the official documentation for function purpose and expected parameters.
  */
-int ph7_result_resource(ph7_context *pCtx, void *pUserData) {
-  return ph7_value_resource(pCtx->pRet, pUserData);
+int ph7_result_resource(ph7_context *pCtx, ph7_resource *pRes) {
+  return ph7_value_resource(pCtx->pRet, pRes);
 }
 /*
  * [CAPIREF: ph7_context_new_scalar()]
@@ -2060,16 +2078,150 @@ int ph7_value_reset_string_cursor(ph7_value *pVal) {
   return PH7_OK;
 }
 /*
- * [CAPIREF: ph7_value_resource()]
- * Please refer to the official documentation for function purpose and expected parameters.
+ * Store a resource in pVal. The callers reference is transferred to pVal;
+ * One must call ph7_resource_ref() before, if the caller wants to keep using pRes.
+ * A NULL pRes stores NULL.
  */
-int ph7_value_resource(ph7_value *pVal, void *pUserData) {
+int ph7_value_resource(ph7_value *pVal, ph7_resource *pRes) {
   /* Invalidate any prior representation */
   PH7_MemObjRelease(pVal);
+  if (pRes == 0) {
+    MemObjSetType(pVal, MEMOBJ_NULL);
+    return PH7_OK;
+  }
   /* Reflect the new type */
-  pVal->x.pOther = pUserData;
+  pVal->x.pOther = pRes;
   MemObjSetType(pVal, MEMOBJ_RES);
   return PH7_OK;
+}
+/*
+ * Allocate a resource with nBytes of zeroed user data.
+ * The returned resource has one reference, owned by the caller.
+ * Return NULL if out of memory or if iMagic is 0.
+ */
+ph7_resource *ph7_resource_new(ph7_vm *pVm, size_t nBytes, sxu32 iMagic, ProcResourceDestroy xDestroy) {
+  ph7_resource *pRes;
+  size_t nTotal;
+  if (iMagic == 0) {
+    /* A resource nobody can recognize, probably bad pointer */
+    return 0;
+  }
+  if (nBytes > (size_t)SXU32_HIGH - sizeof(ph7_resource)) {
+    /* The allocator takes a sxu32, I am not going to rewrite core API and then fix all the calls */
+    return 0;
+  }
+
+  /* NOTE: xDestroy must not be NULL; use empty functions if no action is required.
+   */
+  if (xDestroy == NULL) {
+    return 0;
+  }
+
+  nTotal = sizeof(ph7_resource) + nBytes;
+  pRes = (ph7_resource *)SyMemBackendPoolAlloc(&pVm->sAllocator, (sxu32)nTotal);
+  if (pRes == 0) {
+    return 0;
+  }
+  SyZero(pRes, (sxu32)nTotal);
+  pRes->iMagic = iMagic;
+  pRes->iRef = 1;
+  pRes->nBytes = nBytes;
+  pRes->xDestroy = xDestroy;
+  return pRes;
+}
+/*
+ * [CAPIREF: ph7_resource_ref()]
+ * Take one more reference to the resource.
+ */
+void ph7_resource_ref(ph7_resource *pRes) {
+  pRes->iRef++;
+#if ADDREFLOG
+  fprintf(stderr,"resource_ref %p, iRef++ == %d\r\n",pRes, pRes->iRef);
+#endif
+}
+/*
+ * Release a reference. When the last one is gone, call the destructor (unless the
+ * resource was closed already) and free resource.
+ */
+void ph7_resource_release(ph7_vm *pVm, ph7_resource *pRes) {
+
+  pRes->iRef--;
+  if (pRes->iRef > 0) {
+#if ADDREFLOG
+    fprintf(stderr,"resource_release %p, iRef-- == %d\r\n",pRes, pRes->iRef);
+#endif
+    return;
+  }
+  if (pRes->xDestroy && (pRes->iFlags & PH7_RESOURCE_CLOSED) == 0) {
+    pRes->iFlags |= PH7_RESOURCE_CLOSED;
+#if ADDREFLOG
+    fprintf(stderr,"resource_release %p, iRef == 0, calling xDestroy()\r\n",pRes);
+#endif
+    pRes->xDestroy(pVm, pRes);
+  }
+
+  pRes->iMagic = 0;   /* Debug marker, do not remove! */
+  SyMemBackendPoolFree(&pVm->sAllocator, pRes);
+#if ADDREFLOG
+  fprintf(stderr,"resource_release %p, FREED\r\n",pRes);
+#endif
+}
+/*
+ * Call the destructor now (fclose(),closedir(),...). The resource stays allocated, iRef > 0,
+ * until the last reference is dropped, but ph7_resource_data() returns NULL from now on so subsequent use of this
+ * resource is not possible;
+ *
+ * Closing a closed resource is a no-op.
+ */
+void ph7_resource_close(ph7_vm *pVm, ph7_resource *pRes) {
+  
+  if (pRes->iFlags & PH7_RESOURCE_CLOSED) {
+#if ADDREFLOG
+    fprintf(stderr,"resource_close %p,IS CLOSED ALREADY\r\n",pRes);
+#endif
+    return;
+  }
+  /* Set the flag first: the destructor must not be called twice even if it drops
+   * the last reference to this resource.
+   */
+  pRes->iFlags |= PH7_RESOURCE_CLOSED;
+#if ADDREFLOG
+  fprintf(stderr,"resource_close %p, CLOSING\r\n",pRes);
+#endif
+  if (pRes->xDestroy) {
+#if ADDREFLOG
+    fprintf(stderr,"resource_close %p, Destructing\r\n",pRes);
+#endif
+    pRes->xDestroy(pVm, pRes);
+  }
+}
+/* Check if resource is in CLOSED state
+ * returns TRUE/FALSE
+ */
+int ph7_resource_is_closed(ph7_resource *pRes) {
+  return (pRes->iFlags & PH7_RESOURCE_CLOSED) ? TRUE : FALSE;
+}
+/*
+ * Returns pointer to the user data, or NULL if the resource is of other type
+ * or is closed. iMagic must not be 0. Every user of this API (e.g. xmlengine, fopen, sqlite3, zip etc) 
+ * uses its own magic numbers
+ */
+void *ph7_resource_data(ph7_resource *pRes, sxu32 iMagic) {
+  if (pRes->iMagic != iMagic) {
+    return 0;
+  }
+  if (pRes->iFlags & PH7_RESOURCE_CLOSED) {
+    return 0;
+  }
+  return (void *)pRes->aBlob;
+}
+/*
+ * Return a pointer to the user data without any checks. for destructors:
+ * when destructor runs, the resource is already marked as closed, so
+ * ph7_resource_data() will return NULL.
+ */
+void *ph7_resource_blob(ph7_resource *pRes) {
+  return (void *)pRes->aBlob;
 }
 /*
  * [CAPIREF: ph7_value_release()]

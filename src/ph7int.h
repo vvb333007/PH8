@@ -777,6 +777,22 @@ struct ph7_value {
   sxu32 nIdx;   /* Index number of this entry in the global object allocator 4 / 2*/
 };
 
+/*
+ * Reference counted resource (MEMOBJ_RES values). See the ph7_resource_*() API in ph7.h.
+ * The user data (aBlob) immediately follows the header.
+ */
+#define PH7_RESOURCE_CLOSED 0x01 /* ph7_resource_close() was called: destructor already run */
+
+struct ph7_resource {
+  sxu32 iMagic;                 /* Resource type, chosen by the creator, never 0 */
+  sxi32 iRef;                   /* Reference count */
+  sxu32 iFlags;                 /* PH7_RESOURCE_CLOSED */
+  size_t nBytes;                /* Size of aBlob[] */
+  ProcResourceDestroy xDestroy; /* Called once: on close or when iRef drops to 0. May be NULL */
+  _Alignas(8) sxu8 aBlob[];     /* Resource-specific data */
+};
+_Static_assert(offsetof(ph7_resource, aBlob) % 8 == 0, "ph7_resource::aBlob must be 8-byte aligned");
+
 /* Check if ph7_value is a constant 
  */
 #define IS_CONSTANT(pObj_) ((pObj_)->nIdx == (SXU32_HIGH))
@@ -791,7 +807,7 @@ struct ph7_value {
 #define MEMOBJ_NULL      0x020      /* Memory value is NULL */
 #define MEMOBJ_HASHMAP   0x040   /* Memory value is a hashmap aka 'array' in the PHP jargon */
 #define MEMOBJ_OBJ       0x080       /* Memory value is an object [i.e: class instance] */
-#define MEMOBJ_RES       0x100       /* Memory value is a resource [User private data] */
+#define MEMOBJ_RES       0x100       /* Memory value is a resource: x.pOther points to a ph7_resource */
 
 
 /* Hints. Can coexist with types above,  */
@@ -1122,9 +1138,9 @@ struct ph7_gen_state {
   SyToken *pRawIn;    /* Current processed raw token */
   SyToken *pRawEnd;   /* Last raw token in the stream */
   SySet *pTokenSet;   /* Token containers */
-  sxu32 bInClass:1;   /* Compiling a 'class' statement */
-  sxu32 bReserved:31; /* Reserved/Unused */
+  sxu16 bInClass;   /* Compiling a 'class' statement */
   sxu8   nCtDepth;    /* compile_time / compile_time_once nesting depth */
+  sxu16  nFileIdx;    /* Literal index (pVm->aLitObj) of the file being compiled. Copied into every emitted VmInstr */
   SyHash hCtOnce;     /* paths already included at compile time */
   ph7_ns_state sNs;   /* Namespace state of the file being compiled */
 
@@ -1409,10 +1425,10 @@ struct ph7_class_instance {
  */
 typedef struct VmInstr VmInstr;
 struct VmInstr {
-  sxu8 iOp;  /* Operation to preform */
-  sxi32 iP1; /* First operand */
+  sxu16 iOp;      /* Operation to preform */
+  sxu16 nFileIdx; /* Source file name: index of a string literal in pVm->aLitObj. 0 (the NULL literal) == unknown file */
+  sxi32 iP1;      /* First operand */
 //sxi16 iP1; /* TODO: First operand: Arg/pop count or a flag. */
-//sxu16 nIdx; /* TODO: A corresponding source file name index ( in aMemObj hash )*/
 
   sxu16 iP2; /* Second operand (16 bit is pretty enough for a jump destination and object indices) */
   sxu16 nLine; /* Corresponding source file line number. The file name must be extracted from pVm */
@@ -1516,9 +1532,8 @@ struct ph7_vm {
   SyBlob sConsumer;                /* Default VM consumer [i.e Redirect all VM output to this blob] */
   SyBlob sWorker;                  /* General purpose working buffer */
   SyBlob sArgv;                    /* $argv[] collector [refer to the [getopt()] implementation for more information] */
-  SySet aFiles;                    /* Stack of processed files */
   SySet aPaths;                    /* Set of import paths */
-  SySet aIncluded;                 /* Set of included files */
+  SySet aIncluded;                 /* Files seen so far (main + include/require): sxu16 literal indices, see PH7_VmRegisterFile() */
   SySet aOB;                       /* Stackable output buffers */
   SySet aShutdown;                 /* Stack of shutdown user callbacks */
   SySet aException;                /* Stack of loaded exception */
@@ -1527,19 +1542,26 @@ struct ph7_vm {
   ph7_value sExec;                 /* Compiled script return value [Can be extracted via the PH7_VM_CONFIG_EXEC_VALUE directive]*/
   ph7_value aExceptionCB[2];       /* Installed exception handler callbacks via [set_exception_handler()] */
   ph7_value aErrCB[2];             /* Installed error handler callback via [set_error_handler()] */
-  void *pStdin;                    /* STDIN IO stream */
-  void *pStdout;                   /* STDOUT IO stream */
-  void *pStderr;                   /* STDERR IO stream */
+  ph7_resource *pStdin;            /* STDIN IO stream (the VM holds one reference) */
+  ph7_resource *pStdout;           /* STDOUT IO stream (the VM holds one reference) */
+  ph7_resource *pStderr;           /* STDERR IO stream (the VM holds one reference) */
 
   /* Machine State Register (MSR) bitfields */
   sxu32 iExtensionLoaded;          /* Bitfield. Set bit X means extension X is loaded */
-  int bInReliable:1;               /* TRUE if VM is in 'reliable' mode */
-  int bErrReport:1;                /* TRUE to report all runtime Error/Warning/Notice */
-  int bListing:1;                  /* TRUE generate disasembly */
-  int bHttp:1;                     /* VM is created by HTTP/HTTPS server. pHttpResp contains a pointer 
+  sxu32 bInReliable:1;               /* TRUE if VM is in 'reliable' mode */
+  sxu32 bErrReport:1;                /* TRUE to report all runtime Error/Warning/Notice */
+  sxu32 bListing:1;                  /* TRUE generate disasembly */
+  sxu32 bHttp:1;                     /* VM is created by HTTP/HTTPS server. pHttpResp contains a pointer 
                                       to the response being formed and sent. Used, in particular, by 
                                       `header()` and friends 
                                     */
+#if PH7_ENABLE_INTERRUPTS
+  sxu32 bIntr:1;                     /* VM has pending interrupts */
+  sxu32 nGpioLowIntr; 
+  sxu32 nGpioHighIntr;
+  sxu16 nTimerIntr;
+#endif
+  
   void *pHttpResp;                 /* Response to send, struct ph8_response_t for HTTPD. This pointer is alive during 
                                     * script execution until script execution finished. This pointer points to a local variable so it can be used ONLY in http mode
                                     */
@@ -1562,6 +1584,8 @@ struct ph7_vm {
   int nExceptDepth;                /* Exception depth */
   int nExceptMode;                 
   int nExceptLine;                 /* Exception source code line */
+  sxu16 nExceptFileIdx;            /* Exception source file: literal index in aLitObj (see VmInstr.nFileIdx), set together with nExceptLine */
+  const VmInstr *pCurInstr;        /* Instruction being executed by the innermost VmByteCodeExec(). NULL when the VM is not executing */
   
   int closure_cnt;                 /* Loaded closures counter */
   int json_rc;                     /* JSON return status [refer to json_encode()/json_decode()]*/
@@ -2022,14 +2046,18 @@ PH7_PRIVATE sxi32 PH7_TokenizePHP(const char *zInput, sxu32 nLen, sxu32 nLineSta
 PH7_PRIVATE void PH7_VmReleaseContextValue(ph7_context *pCtx, ph7_value *pValue);
 PH7_PRIVATE sxi32 PH7_VmInitFuncState(ph7_vm *pVm, ph7_vm_func *pFunc, const char *zName, sxu32 nByte,
                                       sxi32 iFlags, void *pUserData);
-PH7_PRIVATE sxi32 VmByteCodeDump(SySet *pByteCode, ProcConsumer xConsumer, void *pUserData);
+PH7_PRIVATE sxi32 VmByteCodeDump(ph7_vm *pVm, SySet *pByteCode, ProcConsumer xConsumer, void *pUserData);
 
 PH7_PRIVATE sxi32 PH7_VmRegisterExtension(ph7_vm *pVm, const char *zName);
 PH7_PRIVATE sxi32 PH7_VmInstallUserFunction(ph7_vm *pVm, ph7_vm_func *pFunc, SyString *pName);
 PH7_PRIVATE sxi32 PH7_VmCreateClassInstanceFrame(ph7_vm *pVm, ph7_class_instance *pObj);
 PH7_PRIVATE sxi32 PH7_VmRefObjRemove(ph7_vm *pVm, sxu32 nIdx, SyHashEntry *pEntry, ph7_hashmap_node *pMapEntry);
 PH7_PRIVATE sxi32 PH7_VmRefObjInstall(ph7_vm *pVm, sxu32 nIdx, SyHashEntry *pEntry, ph7_hashmap_node *pMapEntry, sxi32 iFlags);
-PH7_PRIVATE sxi32 PH7_VmPushFilePath(ph7_vm *pVm, const char *zPath, int nLen, sxu8 bMain, sxi32 *pNew);
+PH7_PRIVATE sxi32 PH7_VmRegisterFile(ph7_vm *pVm, const SyString *pPath, sxu16 *pFileIdx, int *pNew);
+PH7_PRIVATE sxi32 PH7_VmFileName(ph7_vm *pVm, sxu32 nFileIdx, SyString *pName);
+PH7_PRIVATE sxi32 PH7_VmCurrentFileName(ph7_vm *pVm, SyString *pName);
+PH7_PRIVATE sxi32 PH7_VmExceptionFileName(ph7_vm *pVm, SyString *pName);
+PH7_PRIVATE sxi32 PH7_VmMainFileName(ph7_vm *pVm, SyString *pName);
 PH7_PRIVATE ph7_class *PH7_VmExtractClass(ph7_vm *pVm, const char *zName, sxu32 nByte, sxi32 iLoadable, sxi32 iNest);
 PH7_PRIVATE sxi32 PH7_VmIsConstantRegistered(ph7_vm *pVm,const SyString *pName);
 PH7_PRIVATE sxi32 PH7_VmRegisterConstant(ph7_vm *pVm, const SyString *pName, ProcConstant xExpand, void *pUserData);
@@ -2048,7 +2076,7 @@ PH7_PRIVATE sxi32 PH7_VmInit(ph7_vm *pVm, ph7 *pEngine);
 PH7_PRIVATE sxi32 PH7_VmConfigure(ph7_vm *pVm, sxi32 nOp, va_list ap);
 PH7_PRIVATE sxi32 PH7_VmByteCodeExec(ph7_vm *pVm);
 PH7_PRIVATE sxi32 PH7_VmRelease(ph7_vm *pVm);
-PH7_PRIVATE void  PH7_VmPurgeClassInstances(ph7_vm *pVm);
+PH7_PRIVATE void  PH7_VmPurgeRefcounted(ph7_vm *pVm);
 PH7_PRIVATE sxi32 PH7_VmReset(ph7_vm *pVm);
 PH7_PRIVATE sxi32 PH7_VmMakeReady(ph7_vm *pVm);
 PH7_PRIVATE sxu32 PH7_VmInstrLength(ph7_vm *pVm);
@@ -2103,7 +2131,8 @@ PH7_PRIVATE sxi32 PH7_ResetCodeGenerator(ph7_vm *pVm, ProcConsumer xErr, void *p
 #define PH7_GenCompileOOM(_pGen) PH7_GenCompileError((pGen), E_ERROR, 1, "Fatal, engine is running out-of-memory")
 PH7_PRIVATE sxi32 PH7_GenCompileError(ph7_gen_state *pGen, sxi32 nErrType, sxu32 nLine, const char *zFormat, ...);
 
-PH7_PRIVATE sxi32 PH7_CompileScript(ph7_vm *pVm, SyString *pScript, sxi32 iFlags);
+PH7_PRIVATE sxi32 PH7_CompileScript(ph7_vm *pVm, SyString *pScript, sxi32 iFlags, sxu16 nFileIdx);
+PH7_PRIVATE sxi32 PH7_GenFileLiteral(ph7_gen_state *pGen, const SyString *pPath, sxu16 *pFileIdx);
 /* constant.c function prototypes */
 PH7_PRIVATE void PH7_RegisterBuiltInConstant(ph7_vm *pVm);
 /* builtin.c function prototypes */
@@ -2165,16 +2194,16 @@ PH7_PRIVATE ph7_value *PH7_ClassInstanceFetchAttr(ph7_class_instance *pThis, con
 /* vfs.c */
 #ifndef PH7_DISABLE_BUILTIN_FUNC
 PH7_PRIVATE void *PH7_StreamOpenHandle(ph7_vm *pVm, const ph7_io_stream *pStream, const char *zFile,
-                                       int iFlags, int use_include, ph7_value *pResource, int bPushInclude, int *pNew);
+                                       int iFlags, int use_include, ph7_value *pResource);
 PH7_PRIVATE sxi32 PH7_StreamReadWholeFile(void *pHandle, const ph7_io_stream *pStream, SyBlob *pOut);
 PH7_PRIVATE void PH7_StreamCloseHandle(const ph7_io_stream *pStream, void *pHandle);
 #endif /* PH7_DISABLE_BUILTIN_FUNC */
 PH7_PRIVATE const char *PH7_ExtractDirName(const char *zPath, int nByte, int *pLen);
 PH7_PRIVATE sxi32 PH7_RegisterIORoutine(ph7_vm *pVm);
 PH7_PRIVATE const ph7_vfs *PH7_ExportBuiltinVfs(void);
-PH7_PRIVATE void *PH7_ExportStdin(ph7_vm *pVm);
-PH7_PRIVATE void *PH7_ExportStdout(ph7_vm *pVm);
-PH7_PRIVATE void *PH7_ExportStderr(ph7_vm *pVm);
+PH7_PRIVATE ph7_resource *PH7_ExportStdin(ph7_vm *pVm);
+PH7_PRIVATE ph7_resource *PH7_ExportStdout(ph7_vm *pVm);
+PH7_PRIVATE ph7_resource *PH7_ExportStderr(ph7_vm *pVm);
 PH7_PRIVATE sxi32 PH7_GetWholeFile(ph7 *pEngine, const char *zPath, void **pMapView, ph7_int64 *nSize);
 /* lib.c function prototypes */
 #ifndef PH7_DISABLE_BUILTIN_FUNC

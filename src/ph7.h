@@ -58,6 +58,7 @@
  */
 
 #include <stdarg.h> /* needed for the definition of va_list */
+#include <stddef.h> /* size_t */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -114,12 +115,13 @@
 extern "C" {
 #endif
   /* Forward declaration to public objects */
-  typedef struct ph7_sqlite ph7_sqlite;  // TODO: rename tp ph7_sqlite
+  typedef struct ph7_sqlite ph7_sqlite;
   typedef struct ph7_io_stream ph7_io_stream;
   typedef struct ph7_context ph7_context;
   typedef struct ph7_value ph7_value;
   typedef struct ph7_vfs ph7_vfs;
   typedef struct ph7_vm ph7_vm;
+  typedef struct ph7_resource ph7_resource;
   typedef struct ph7 ph7;
 /*
  * ------------------------------
@@ -678,7 +680,8 @@ typedef struct ph8_http_request {
   PH7_APIEXPORT ph7_int64 ph7_value_to_int64(ph7_value *pValue);
   PH7_APIEXPORT double ph7_value_to_double(ph7_value *pValue);
   PH7_APIEXPORT const char *ph7_value_to_string(ph7_value *pValue, int *pLen);
-  PH7_APIEXPORT void *ph7_value_to_resource(ph7_value *pValue);
+  PH7_APIEXPORT ph7_resource *ph7_value_to_resource(ph7_value *pValue);
+  PH7_APIEXPORT void *ph7_value_to_resource_data(ph7_value *pValue, sxu32 iMagic);
   PH7_APIEXPORT int ph7_value_compare(ph7_value *pLeft, ph7_value *pRight, int bStrict);
   /* Setting The Result Of A Foreign Function */
   PH7_APIEXPORT int ph7_result_int(ph7_context *pCtx, int iValue);
@@ -689,7 +692,7 @@ typedef struct ph8_http_request {
   PH7_APIEXPORT int ph7_result_string(ph7_context *pCtx, const char *zString, int nLen);
   PH7_APIEXPORT int ph7_result_string_format(ph7_context *pCtx, const char *zFormat, ...);
   PH7_APIEXPORT int ph7_result_value(ph7_context *pCtx, ph7_value *pValue);
-  PH7_APIEXPORT int ph7_result_resource(ph7_context *pCtx, void *pUserData);
+  PH7_APIEXPORT int ph7_result_resource(ph7_context *pCtx, ph7_resource *pRes);
   /* Call Context Handling Interfaces */
   PH7_APIEXPORT int ph7_context_output(ph7_context *pCtx, const char *zString, int nLen);
   PH7_APIEXPORT int ph7_context_output_format(ph7_context *pCtx, const char *zFormat, ...);
@@ -724,7 +727,7 @@ typedef struct ph8_http_request {
   PH7_APIEXPORT int ph7_value_string(ph7_value *pVal, const char *zString, int nLen);
   PH7_APIEXPORT int ph7_value_string_format(ph7_value *pVal, const char *zFormat, ...);
   PH7_APIEXPORT int ph7_value_reset_string_cursor(ph7_value *pVal);
-  PH7_APIEXPORT int ph7_value_resource(ph7_value *pVal, void *pUserData);
+  PH7_APIEXPORT int ph7_value_resource(ph7_value *pVal, ph7_resource *pRes);
   PH7_APIEXPORT int ph7_value_release(ph7_value *pVal);
   PH7_APIEXPORT ph7_value *ph7_array_fetch(ph7_value *pArray, const char *zKey, int nByte);
   PH7_APIEXPORT int ph7_array_walk(ph7_value *pArray, int (*xWalk)(ph7_value *, ph7_value *, void *), void *pUserData);
@@ -747,6 +750,35 @@ typedef struct ph8_http_request {
   PH7_APIEXPORT int ph7_value_is_object(ph7_value *pVal);
   PH7_APIEXPORT int ph7_value_is_resource(ph7_value *pVal);
   PH7_APIEXPORT int ph7_value_is_empty(ph7_value *pVal);
+
+  /* A reference counted resources.
+   *
+   * A resource is a block of user data (nBytes long) prefixed by a small header that
+   * holds a reference counter, a type magic and a destructor. Destructor function is called
+   * when the resource's refcounter drops to zero
+   *
+   *  ph7_resource_new()       Allocate a resource. The caller owns the only reference (iRef == 1).
+   *                           iMagic must not be 0
+   *  ph7_resource_ref()       Take one more reference
+   *  ph7_resource_release()   Release reference. The last one calls the destructor (if not called yet) and frees the memory
+   *  ph7_resource_close()     Calls the destructor directly (used by xmlengine, fclose, closedir etc). The memory
+   *                           stays allocated, refcounter is >0; but ph7_resource_data() returns NULL from
+   *                           now on; 
+   *  ph7_resource_data()      Pointer to the user data, or NULL if the magic does not match or
+   *                           the resource is closed; this way resource users can avoid "foreign" resources, so fclose(opendir()) will not crash 
+   *  ph7_resource_blob()      Pointer to the user data, no checks. This is purely for destructors: when destructor runs, the resource is already marked as closed.
+   *
+   * ph7_value_resource() and ph7_result_resource() transfer caller's reference! call ph7_resource_ref() first
+   * if you want to keep a pointer to the resource yourself.
+   */
+  typedef void (*ProcResourceDestroy)(ph7_vm *pVm, ph7_resource *pRes);
+  PH7_APIEXPORT ph7_resource *ph7_resource_new(ph7_vm *pVm, size_t nBytes, sxu32 iMagic, ProcResourceDestroy xDestroy);
+  PH7_APIEXPORT void ph7_resource_ref(ph7_resource *pRes);
+  PH7_APIEXPORT void ph7_resource_release(ph7_vm *pVm, ph7_resource *pRes);
+  PH7_APIEXPORT void ph7_resource_close(ph7_vm *pVm, ph7_resource *pRes);
+  PH7_APIEXPORT int ph7_resource_is_closed(ph7_resource *pRes);
+  PH7_APIEXPORT void *ph7_resource_data(ph7_resource *pRes, sxu32 iMagic);
+  PH7_APIEXPORT void *ph7_resource_blob(ph7_resource *pRes);
   /* Global Library Management Interfaces */
   PH7_APIEXPORT int ph7_lib_init(void);
   PH7_APIEXPORT int ph7_lib_config(int nConfigOp, ...);

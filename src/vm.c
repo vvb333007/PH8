@@ -13,7 +13,7 @@
 /* BUG: if an anonymous function, defined in a class method uses 'use($this)' as a capture list
         then $this receives one extra iRef and thus never dies , creating a leak
 
-        Right now the PH7_VmPurgeClassInstances() is called when script is finished
+        Right now the PH7_VmPurgeRefcounted() is called when script is finished
         forcefully unreferencing all class instances to call destructors. 
 
         As a consequence of this, class destructors are not allowed to use their class members
@@ -64,6 +64,21 @@ PH7_PRIVATE int PH7_VmIsCallable(ph7_vm *pVm, ph7_value *pValue, int CallInvoke)
 PH7_PRIVATE sxi32 PH7_VmThrow(ph7_vm *pVm, const char *zName, int nBytes, const char *zFormat, ...);
 static sxi32 VmMountNewClasses(ph7_vm *pVm);
 
+/*
+ * The CALL/DONE pair built on the C stack by PH7_VmCallClassMethod(),
+ * PH7_VmCallUserFunction() and PH7_VmThrow() is executed "at" the instruction
+ * which is running now: copy its file and line, so the frame created by the CALL
+ * points to the real call site (backtraces, debug_backtrace(), exception traces)
+ */
+static void VmTrampolinePosition(ph7_vm *pVm, VmInstr *aInstr) {
+  const VmInstr *pCur = pVm->pCurInstr;
+  sxu16 nFileIdx = pCur ? pCur->nFileIdx : 0;
+  sxu16 nLine = pCur ? pCur->nLine : 0;
+
+  aInstr[0].nFileIdx = aInstr[1].nFileIdx = nFileIdx;
+  aInstr[0].nLine = aInstr[1].nLine = nLine;
+}
+
 
 /* Runtime exception thrower, to be used in VmByteCodeExec() only */
 #define VM_EXCEPTION_GOTO(fname_, flen_, fmt_, ... ) \
@@ -71,6 +86,7 @@ static sxi32 VmMountNewClasses(ph7_vm *pVm);
               sxi32 ret_; \
               VmFrame *pFrame_ = pVm->pFrame; \
               pVm->nExceptLine = aInstr[pc].nLine; \
+              pVm->nExceptFileIdx = aInstr[pc].nFileIdx; \
               if (is_callback) goto Abort; \
               if (PH7_EXCEPTION == (ret_ = PH7_VmThrow(pVm, fname_, flen_,fmt_,__VA_ARGS__ ))) { \
                 /* Exception handled: a catch() block has executed.. */ \
@@ -193,6 +209,7 @@ struct VmFrame {
   SySet sRef;                /* Local reference table (VmSlot instance) */
   sxi16 iFlags;              /* Frame configuration flags (See below)*/
   sxu16 nLine;               /* Call from the source line nLine has created this frame */
+  sxu16 nFileIdx;            /* ..of this file (literal index in aLitObj, 0 == unknown) */
   sxu32 iExceptionJump;      /* Exception jump destination */
   VmInstr *pExcByteCode;     /* Code segment for iExceptionJump */
 };
@@ -541,28 +558,45 @@ PH7_PRIVATE sxi32 PH7_VmEmitInstr(
   ph7_gen_state *pGen
 ) {
   VmInstr sInstr;
+  sxu32 nFileIdx;
+  sxu32 nLine;
   sxi32 rc;
+
+  /* pGen can be NULL (raw HTML chunks, trailing OP_DONE): take the file index
+   * from the VM's own code generator anyway, it is the same object
+   */
+  nFileIdx = pVm->sCodeGen.nFileIdx;
+  nLine = (pGen == NULL || pGen->pIn == NULL) ? 0 : pGen->pIn->nLine;
+
+  /* VmInstr fields are 16 bit wide!
+   */
+  if (iOp < 0 || iOp > SXU16_HIGH) {
+    PH7_GenCompileError(&pVm->sCodeGen, E_ERROR, nLine, "Fatal, opcode %d does not fit into 16 bits", iOp);
+    return SXERR_ORANGE;
+  }
+  if (iP2 > SXU16_HIGH) {
+    /* LOADC literal index or a jump destination */
+    PH7_GenCompileError(&pVm->sCodeGen, E_ERROR, nLine,
+                        "Fatal, operand P2 (%u) is out of 16 bit range: too many literals or instructions", iP2);
+    return SXERR_ORANGE;
+  }
+  if (nFileIdx > SXU16_HIGH) {
+    /* Can't happen: GenStateSetFile() never stores a wider index */
+    PH7_GenCompileError(&pVm->sCodeGen, E_ERROR, nLine, "Fatal, file name literal index (%u) is out of 16 bit range", nFileIdx);
+    return SXERR_ORANGE;
+  }
+
   /* Fill the VM instruction */
-  sInstr.iOp = (sxu8)iOp;
+  sInstr.iOp = (sxu16)iOp;
+  sInstr.nFileIdx = (sxu16)nFileIdx;
   sInstr.iP1 = iP1;
-  sInstr.iP2 = iP2;
+  sInstr.iP2 = (sxu16)iP2;
   sInstr.p3 = p3;
-  sInstr.nLine = pGen == NULL ? 0 : pGen->pIn->nLine;
+  sInstr.nLine = (sxu16)nLine;
   if (pIndex) {
     /* Instruction index in the bytecode array */
     *pIndex = SySetUsed(pVm->pByteContainer);
   }
-#if DISASM
-  fprintf(stderr, "  % 10s %d %u %p # PC=%u, line: %d\n",
-         VmInstrToString(sInstr.iOp),
-
-          sInstr.iP1,
-          sInstr.iP2,
-          sInstr.p3,
-          SySetUsed(pVm->pByteContainer),
-          sInstr.nLine);
-
-#endif 
   /* Finally,record the instruction */
   rc = SySetPut(pVm->pByteContainer, (const void *)&sInstr);
   if (rc != SXRET_OK) {
@@ -584,12 +618,6 @@ PH7_PRIVATE sxi32 PH7_VmSetByteCodeContainer(ph7_vm *pVm, SySet *pContainer) {
     pVm->pByteContainer = &(*pContainer);
     
   }
-#if DISASM  
-  if (pVm->pByteContainer == &pVm->aByteCode)
-    fprintf(stderr, ".section .text\r\n");
-  else
-    fprintf(stderr, ".section .text.%p\r\n", pVm->pByteContainer);
-#endif
   return SXRET_OK;
 }
 /*
@@ -668,6 +696,7 @@ static sxi32 VmEnterFrame(
   void *pUserData,           /* Upper-layer private data */
   ph7_class_instance *pThis, /* Top most class instance [i.e: Object in the PHP jargon]. NULL otherwise */
   sxi32 nLine,               /* Source file line number which caused frame creation or 0 */
+  sxu16 nFileIdx,            /* Source file (literal index) which caused frame creation or 0 */
   VmFrame **ppFrame          /* OUT: Top most active frame */
 ) {
   VmFrame *pFrame;
@@ -679,6 +708,7 @@ static sxi32 VmEnterFrame(
   /* Link to the list of active VM frame */
   pFrame->pParent = pVm->pFrame;
   pFrame->nLine = nLine;
+  pFrame->nFileIdx = nFileIdx;
   pVm->pFrame = pFrame;
   if (ppFrame) {
     /* Write a pointer to the new VM frame */
@@ -1183,9 +1213,9 @@ PH7_PRIVATE ph7_value *VmReserveMemObj(ph7_vm *pVm, sxu32 *pIndex) {
  * in a VM objects pool (pVm->aMemObj)
  *
  */
-PH7_PRIVATE void PH7_VmPurgeClassInstances(ph7_vm *pVm) {
+PH7_PRIVATE void PH7_VmPurgeRefcounted(ph7_vm *pVm) {
 
-  sxi32 Index, nKilled = 0;
+  sxi32 Index, nKilled = 0, nRes = 0;
 
   if (0 < (Index = SySetUsed(&pVm->aMemObj))) {
 
@@ -1202,22 +1232,25 @@ PH7_PRIVATE void PH7_VmPurgeClassInstances(ph7_vm *pVm) {
 
         PH7_MemObjRelease(pObj);
         nKilled++;
+      } else if ((pObj->iFlags & MEMOBJ_RES) != 0) {
+        ph7_resource_close(pVm, (ph7_resource *)((ph7_class_instance *)pObj->x.pOther));
+        nRes++;
       }
       pObj++;
 
     } while (--Index);
   }
-#if ADDREFLOG
-    fprintf(stderr,"Purge class instances: %d stale objects killed\n", nKilled);
-#endif
 
+  if (nKilled + nRes) {
+    VmErrorFormat(pVm, PH7_CTX_WARNING, "Memory purge: %d stale objects and %d resources were freed\n", nKilled, nRes);
+  }
 }
 
 
 
 
 /* Forward declaration */
-static sxi32 VmEvalChunk(ph7_vm *pVm, ph7_context *pCtx, SyString *pChunk, int iFlags, int bTrueReturn);
+static sxi32 VmEvalChunk(ph7_vm *pVm, ph7_context *pCtx, SyString *pChunk, int iFlags, int bTrueReturn, sxu16 nFileIdx);
 /*
  * Built-in classes/interfaces and some functions that cannot be implemented
  * directly as foreign functions.
@@ -1243,12 +1276,12 @@ static sxi32 VmEvalChunk(ph7_vm *pVm, ph7_context *pCtx, SyString *pChunk, int i
   "" \
   "  public function getMessage() { return $this->message; }" \
   "  public function getCode() { return $this->code; }" \
-  "  public function getFile() { return __FILE__; }" \
+  "  public function getFile() { return __EFILE__; }" \
   "  public function getLine() { return __ELINE__; }" \
   "  public function getTrace(){ return $this->trace; }" \
   "  public function getTraceAsString() { return debug_string_backtrace(); }" \
   "  public function getPrevious() { return null; }" \
-  "  public function __toString() { return __FILE__.':'.__ELINE__.', code='.$this->code.', message: '.$this->message; }" \
+  "  public function __toString() { return __EFILE__.':'.__ELINE__.', code='.$this->code.', message: '.$this->message; }" \
   "}" \
   "/* Exception. These exceptions are user thrown" \
   " *" \
@@ -1631,9 +1664,8 @@ PH7_PRIVATE sxi32 PH7_VmInit(
   SySetInit(&pVm->aShutdown, &pVm->sAllocator, sizeof(VmShutdownCB));
   SySetInit(&pVm->aException, &pVm->sAllocator, sizeof(ph7_exception *));
   /* Configuration containers */
-  SySetInit(&pVm->aFiles, &pVm->sAllocator, sizeof(SyString));
   SySetInit(&pVm->aPaths, &pVm->sAllocator, sizeof(SyString));
-  SySetInit(&pVm->aIncluded, &pVm->sAllocator, sizeof(SyString));
+  SySetInit(&pVm->aIncluded, &pVm->sAllocator, sizeof(sxu16)); /* Literal indices of the files seen so far */
   SySetInit(&pVm->aOB, &pVm->sAllocator, sizeof(VmObEntry));
   SySetInit(&pVm->aIOstream, &pVm->sAllocator, sizeof(ph7_io_stream *));
   /* Error callbacks containers */
@@ -1683,7 +1715,7 @@ PH7_PRIVATE sxi32 PH7_VmInit(
 
 
   /* Create the global frame */
-  rc = VmEnterFrame(pVm, 0, 0,0,0);
+  rc = VmEnterFrame(pVm, 0, 0, 0, 0, 0);
   if (rc != SXRET_OK) {
     goto Err;
   }
@@ -1700,7 +1732,7 @@ PH7_PRIVATE sxi32 PH7_VmInit(
 //#ifdef NOSTDLIB
 //#else
   SyStringInitFromBuf(&sBuiltin, PH7_BUILTIN_LIB, sizeof(PH7_BUILTIN_LIB) - 1);
-  VmEvalChunk(pVm, 0, &sBuiltin, PH7_PHP_ONLY, FALSE);
+  VmEvalChunk(pVm, 0, &sBuiltin, PH7_PHP_ONLY, FALSE, PH7_LITPOOL_NULL /* builtin: no file */);
 //#endif
   
   /* Reset the code generator */
@@ -2548,6 +2580,7 @@ PH7_PRIVATE sxi32 PH7_VmConfigure(
  * (STDOUT).
  */
 PH7_PRIVATE sxi32 VmByteCodeDump(
+  ph7_vm *pVm,            /* VM */
   SySet *pByteCode,       /* Bytecode container */
   ProcConsumer xConsumer, /* Dump consumer callback */
   void *pUserData         /* Last argument to xConsumer() */
@@ -2561,21 +2594,32 @@ PH7_PRIVATE sxi32 VmByteCodeDump(
   n = 0;
 //  xConsumer((const void *)zDump, sizeof(zDump) - 1, pUserData);
   /* Dump instructions */
-  sxi32 nLine = 0;
+  sxi32 nLine = 0,
+        nFile = 0;
   for (;;) {
     if (pInstr >= pEnd) {
       /* No more instructions */
       break;
     }
-    if (pInstr->nLine != nLine) {
+    if (pInstr->nLine != nLine || pInstr->nFileIdx != nFile) {
+
       nLine = pInstr->nLine;
+      nFile = pInstr->nFileIdx;
+
+      SyString sName = {
+        .zString = "<stdlib>",
+        .nByte = sizeof("<stdlib>") -1,
+      };
+
+      PH7_VmFileName(pVm, nFile, &sName);
 
       /* Format and call the consumer callback */
-      rc = SyProcFormat(xConsumer, pUserData, "#%08x:  % 10s %d %u %qx; line %u\n",n,
+      rc = SyProcFormat(xConsumer, pUserData, "#%08x:  % 10s %d %u %qx; from %z:%u\n",n,
                         VmInstrToString(pInstr->iOp), 
                         pInstr->iP1,
                         pInstr->iP2,
                         (uintptr_t)pInstr->p3,
+                        &sName,
                         pInstr->nLine);
     } else {
       rc = SyProcFormat(xConsumer, pUserData, "#%08x:  % 10s %d %u %qx\n",n,
@@ -2618,6 +2662,77 @@ static sxi32 VmCallErrorHandler(ph7_vm *pVm, SyBlob *pMsg) {
   return rc;
 }
 /*
+ * Source file name by its literal index (VmInstr.nFileIdx, VmFrame.nFileIdx, pVm->nExceptFileIdx).
+ * pName points into the literal table, it stays valid while the VM is alive.
+ * Return SXRET_OK on success, SXERR_NOTFOUND for index 0 ("unknown file": builtin
+ * PHP code, trampolines) or for an index which is not a string literal.
+ */
+PH7_PRIVATE sxi32 PH7_VmFileName(ph7_vm *pVm, sxu32 nFileIdx, SyString *pName) {
+  ph7_value *pObj;
+
+  if (nFileIdx == PH7_LITPOOL_NULL) {
+    return SXERR_NOTFOUND;
+  }
+  pObj = (ph7_value *)SySetAt(&pVm->aLitObj, nFileIdx);
+  if (pObj == NULL || (pObj->iFlags & MEMOBJ_STRING) == 0 || SyBlobLength(&pObj->sBlob) < 1) {
+    return SXERR_NOTFOUND;
+  }
+  SyStringInitFromBuf(pName, SyBlobData(&pObj->sBlob), SyBlobLength(&pObj->sBlob));
+  return SXRET_OK;
+}
+/*
+ * Literal index of the file the VM is at right now.
+ *  - Inside VmByteCodeExec(): file of the current instruction, 0 for builtin (stdlib) code.
+ *  - Outside of execution: the file being compiled, if any (0 otherwise).
+ */
+static sxu16 VmCurrentFileIdx(ph7_vm *pVm) {
+  if (pVm->pCurInstr) {
+    return pVm->pCurInstr->nFileIdx;
+  }
+  return pVm->sCodeGen.nFileIdx;
+}
+/*
+ * Name of the file the VM is at right now (see VmCurrentFileIdx()).
+ * SXERR_NOTFOUND: builtin code or no file at all.
+ */
+PH7_PRIVATE sxi32 PH7_VmCurrentFileName(ph7_vm *pVm, SyString *pName) {
+  return PH7_VmFileName(pVm, VmCurrentFileIdx(pVm), pName);
+}
+/*
+ * Name of the file where the exception in flight was raised (see nExceptLine).
+ * Meant for __FILE__-like constants used by Throwable::getFile()
+ */
+PH7_PRIVATE sxi32 PH7_VmExceptionFileName(ph7_vm *pVm, SyString *pName) {
+  if (pVm->nExceptLine == 0) {
+    /* No exception in flight */
+    return PH7_VmCurrentFileName(pVm, pName);
+  }
+  return PH7_VmFileName(pVm, pVm->nExceptFileIdx, pName);
+}
+/*
+ * Position in the user's code (file and line) the VM is at right now.
+ * When builtin (stdlib) code is running, e.g. Throwable::__construct() calling
+ * debug_backtrace(), walk up the frames to the nearest call made from a known file.
+ * Return SXRET_OK on success, SXERR_NOTFOUND if no position is known
+ */
+static sxi32 VmUserPosition(ph7_vm *pVm, SyString *pFile, sxu32 *pLine) {
+  VmFrame *pFrame;
+
+  if (pVm->pCurInstr && SXRET_OK == PH7_VmFileName(pVm, pVm->pCurInstr->nFileIdx, pFile)) {
+    *pLine = pVm->pCurInstr->nLine;
+    return SXRET_OK;
+  }
+  for (pFrame = pVm->pFrame; pFrame != NULL; pFrame = pFrame->pParent) {
+    if (SXRET_OK == PH7_VmFileName(pVm, pFrame->nFileIdx, pFile)) {
+      *pLine = pFrame->nLine;
+      return SXRET_OK;
+    }
+  }
+  /* Not executing: top of the file stack, line unknown */
+  *pLine = 0;
+  return PH7_VmCurrentFileName(pVm, pFile);
+}
+/*
  * Throw a run-time error and invoke the supplied VM output consumer callback.
  * Refer to the implementation of [ph7_context_throw_error()] for additional
  * information.
@@ -2629,7 +2744,7 @@ PH7_PRIVATE sxi32 PH7_VmThrowError(
   const char *zMessage /* Null terminated error message */
 ) {
   SyBlob *pWorker = &pVm->sWorker;
-  SyString *pFile;
+  SyString sFile;
   const char *zErr;
   sxi32 rc;
   if (!pVm->bErrReport) {
@@ -2638,14 +2753,13 @@ PH7_PRIVATE sxi32 PH7_VmThrowError(
   }
   /* Reset the working buffer */
   SyBlobReset(pWorker);
-  /* Peek the processed file if available */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
-  if (pFile) {
+  /* File of the instruction being executed */
+  if (SXRET_OK == PH7_VmCurrentFileName(pVm, &sFile)) {
     /* Append file name */
-    SyBlobAppend(pWorker, pFile->zString, pFile->nByte);
+    SyBlobAppend(pWorker, sFile.zString, sFile.nByte);
     SyBlobAppend(pWorker, (const void *)":", sizeof(char));
   } else {
-    SyBlobAppend(pWorker, (const void *)"<stdlib>:", sizeof(char));
+    SyBlobAppend(pWorker, (const void *)"<stdlib>:", sizeof("<stdlib>:") - 1);
   }
   zErr = "[E]: ";
   switch (iErr) {
@@ -2671,15 +2785,17 @@ PH7_PRIVATE sxi32 PH7_VmThrowError(
  * Refer to the implementation of [ph7_context_throw_error_format()] for additional
  * information.
  */
+#define VM_FILE_CURRENT (-1) /* VmThrowErrorAp(): report the file of the instruction being executed */
 static sxi32 VmThrowErrorAp(
   ph7_vm *pVm,         /* Target VM */
   SyString *pFuncName, /* Function name. NULL otherwise */
   sxi32 iErr,          /* Severity level: [i.e: Error,Warning or Notice] */
+  sxi32 iFileIdx,      /* Literal index of the file to report or VM_FILE_CURRENT */
   const char *zFormat, /* Format message */
   va_list ap           /* Variable list of arguments */
 ) {
   SyBlob *pWorker = &pVm->sWorker;
-  SyString *pFile;
+  SyString sFile;
   const char *zErr;
   sxi32 rc;
   if (!pVm->bErrReport) {
@@ -2702,11 +2818,14 @@ static sxi32 VmThrowErrorAp(
     SyBlobAppend(pWorker, pFuncName->zString, pFuncName->nByte);
     SyBlobAppend(pWorker, "(): ", sizeof("(): ") - 1);
   }
-  /* Peek the processed file if available */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
-  if (pFile) {
-    /* Append file name */
-    SyBlobAppend(pWorker, pFile->zString, pFile->nByte);
+  /* Append file name if known */
+  if (iFileIdx == VM_FILE_CURRENT) {
+    rc = PH7_VmCurrentFileName(pVm, &sFile);
+  } else {
+    rc = PH7_VmFileName(pVm, (sxu32)iFileIdx, &sFile);
+  }
+  if (rc == SXRET_OK) {
+    SyBlobAppend(pWorker, sFile.zString, sFile.nByte);
     SyBlobAppend(pWorker, (const void *)":", sizeof(char));
   }
   SyBlobFormatAp(pWorker, zFormat, ap);
@@ -2726,7 +2845,20 @@ static sxi32 VmErrorFormat(ph7_vm *pVm, sxi32 iErr, const char *zFormat, ...) {
   va_list ap;
   sxi32 rc;
   va_start(ap, zFormat);
-  rc = VmThrowErrorAp(pVm, 0, iErr, zFormat, ap);
+  rc = VmThrowErrorAp(pVm, 0, iErr, VM_FILE_CURRENT, zFormat, ap);
+  va_end(ap);
+  return rc;
+}
+/*
+ * Same as VmErrorFormat() but the message is reported against the given file
+ * (literal index) instead of the file being executed. Used for uncaught exceptions:
+ * the error must point to where the exception was raised.
+ */
+static sxi32 VmErrorFormatAt(ph7_vm *pVm, sxi32 iErr, sxu16 nFileIdx, const char *zFormat, ...) {
+  va_list ap;
+  sxi32 rc;
+  va_start(ap, zFormat);
+  rc = VmThrowErrorAp(pVm, 0, iErr, (sxi32)nFileIdx, zFormat, ap);
   va_end(ap);
   return rc;
 }
@@ -2740,7 +2872,7 @@ static sxi32 VmErrorFormat(ph7_vm *pVm, sxi32 iErr, const char *zFormat, ...) {
  */
 PH7_PRIVATE sxi32 PH7_VmThrowErrorAp(ph7_vm *pVm, SyString *pFuncName, sxi32 iErr, const char *zFormat, va_list ap) {
   sxi32 rc;
-  rc = VmThrowErrorAp(pVm, &(*pFuncName), iErr, zFormat, ap);
+  rc = VmThrowErrorAp(pVm, &(*pFuncName), iErr, VM_FILE_CURRENT, zFormat, ap);
   return rc;
 }
 /*
@@ -2766,6 +2898,7 @@ static sxi32 VmByteCodeExec(
   int is_callback     /* TRUE if we are executing a callback */
 ) {
   VmInstr *pInstr;
+  const VmInstr *pPrevInstr; /* pVm->pCurInstr of the caller, restored on every exit */
   ph7_value *pTos;
   SySet aArg;
   sxu16 nLine;
@@ -2783,6 +2916,12 @@ static sxi32 VmByteCodeExec(
   }
   pc = 0;
   pInstr = &aInstr[0];
+
+  /* From now on run-time errors are reported against aInstr[pc] (file and line).
+   * Restored on exit, so OP_CALL post-processing in the caller reports the caller's position
+   */
+  pPrevInstr = pVm->pCurInstr;
+  pVm->pCurInstr = pInstr;
 
   /* Check nRecursionDepth here 
    * Once call depth reaches critical value (<16 calls left) am exception is thrown. 
@@ -2806,9 +2945,13 @@ static sxi32 VmByteCodeExec(
 
   /* Execute as much as we can */
   for (;;) {
-
+#if PH7_ENABLE_INTERRUPTS
+    /* Check interrupts */
+    if (pVm->)
+#endif
     /* Fetch the instruction to execute */
     pInstr = &aInstr[pc];
+    pVm->pCurInstr = pInstr;
     nLine = pInstr->nLine;
     rc = SXRET_OK;
 
@@ -5296,7 +5439,7 @@ static sxi32 VmByteCodeExec(
           VmFrame *pFrame;
           SySetPut(&pVm->aException, (const void *)&pException);
           /* Create the exception frame */
-          rc = VmEnterFrame(pVm, 0, 0, nLine, &pFrame);
+          rc = VmEnterFrame(pVm, 0, 0, nLine, pInstr->nFileIdx, &pFrame);
           if (rc != SXRET_OK) {
             //VmErrorFormat(pVm, PH7_CTX_ERR, "Fatal PH7 engine is runnig out of memory");
 
@@ -5360,6 +5503,7 @@ static sxi32 VmByteCodeExec(
            */
           if (0 == pVm->nExceptLine) {
             pVm->nExceptLine = aInstr[pc].nLine;
+            pVm->nExceptFileIdx = aInstr[pc].nFileIdx;
           }
 //          fprintf(stderr,"pVm->nExceptLine == %d\n", pVm->nExceptLine);
 
@@ -5404,6 +5548,7 @@ static sxi32 VmByteCodeExec(
           }
           /* Pop the top entry, reset the exception line number */
           pVm->nExceptLine = 0;
+          pVm->nExceptFileIdx = 0;
           VmPopOperand(&pTos, 1);
           /* Perform an unconditional jump */
           pc = nJump - 1;
@@ -6465,7 +6610,7 @@ static sxi32 VmByteCodeExec(
 
              /* Create a new VM frame  */
             // TODO: check if this frame leaks after exception
-            rc = VmEnterFrame(pVm, pVmFunc, pThis, nLine, &pFrame);
+            rc = VmEnterFrame(pVm, pVmFunc, pThis, nLine, pInstr->nFileIdx, &pFrame);
             if (rc != SXRET_OK) {
               /* Pop given arguments */
               if (pInstr->iP1 > 0) {
@@ -6974,6 +7119,7 @@ Done:
   fprintf(stderr,"%p: OP_DONE: %u elements on the OPSTACK\n",pStack,(unsigned int)(((uintptr_t)pStack - (uintptr_t)pTos)/sizeof(*pTos)));
 #endif
   pVm->nRecursionDepth--;
+  pVm->pCurInstr = pPrevInstr;
   return SXRET_OK;
 
 Abort:
@@ -6987,7 +7133,7 @@ Abort:
   }
   //fprintf(stderr,"Recursion depth is %d\n",pVm->nRecursionDepth);
   pVm->nRecursionDepth--;
-  
+  pVm->pCurInstr = pPrevInstr;
   return PH7_ABORT;
 Exception:
 #if DEVEL
@@ -6999,6 +7145,7 @@ Exception:
     pTos--;
   }
   pVm->nRecursionDepth--;
+  pVm->pCurInstr = pPrevInstr;
   return PH7_EXCEPTION;
 }
 /*
@@ -7305,7 +7452,7 @@ PH7_PRIVATE sxi32 PH7_VmDump(
   void *pUserData         /* Last argument to xConsumer() */
 ) {
   sxi32 rc;
-  rc = VmByteCodeDump(pVm->pByteContainer, xConsumer, pUserData);
+  rc = VmByteCodeDump(pVm, pVm->pByteContainer, xConsumer, pUserData);
   return rc;
 }
 /*
@@ -8562,7 +8709,7 @@ PH7_PRIVATE sxi32 PH7_VmCallClassMethod(
   ph7_value **apArg          /* Method arguments */
 ) {
   ph7_value *aStack;
-  VmInstr aInstr[2];
+  VmInstr aInstr[2] = { 0 }; /* nFileIdx, nLine: 0 == unknown */
   int iCursor;
   int i;
   sxi32 rc;
@@ -8608,6 +8755,7 @@ PH7_PRIVATE sxi32 PH7_VmCallClassMethod(
   aInstr[0].iP1 = nArg; /* Total number of given arguments */
   aInstr[0].iP2 = 0;
   aInstr[0].p3 = 0;
+  VmTrampolinePosition(pVm, aInstr);
   /* Emit the DONE instruction */
   aInstr[1].iOp = PH7_OP_DONE;
   aInstr[1].iP1 = 1; /* Extract method return value */
@@ -8635,7 +8783,7 @@ PH7_PRIVATE sxi32 PH7_VmCallUserFunction(
   ph7_value *pResult /* Store callback return value here. NULL otherwise */
 ) {
   ph7_value *aStack;
-  VmInstr aInstr[2];
+  VmInstr aInstr[2] = { 0 }; /* nFileIdx, nLine: 0 == unknown */
   int i;
   if ((pFunc->iFlags & (MEMOBJ_STRING | MEMOBJ_HASHMAP)) == 0) {
     /* Don't bother processing,it's invalid anyway */
@@ -8724,6 +8872,7 @@ PH7_PRIVATE sxi32 PH7_VmCallUserFunction(
   aInstr[0].iP1 = nArg; /* Total number of given arguments */
   aInstr[0].iP2 = 0;
   aInstr[0].p3 = 0;
+  VmTrampolinePosition(pVm, aInstr);
   /* Emit the DONE instruction */
   aInstr[1].iOp = PH7_OP_DONE;
   aInstr[1].iP1 = 1; /* Extract function return value if available */
@@ -8785,7 +8934,8 @@ PH7_PRIVATE sxi32 PH7_VmThrow(ph7_vm *pVm, const char *zName, int nByte, const c
   aInstr[0].iOp = PH7_OP_CALL;
   aInstr[0].iP1 = 1; /* Total number of given arguments */
   aInstr[0].iP2 = 0;
-  aInstr[0].p3 = 0; 
+  aInstr[0].p3 = 0;
+  VmTrampolinePosition(pVm, aInstr); 
 
   /* Emit the DONE instruction */
   aInstr[1].iOp = PH7_OP_DONE;
@@ -10282,7 +10432,7 @@ static int vm_builtin_assert(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     SyString sChunk;
     SyStringInitFromBuf(&sChunk, SyBlobData(&pAssert->sBlob), SyBlobLength(&pAssert->sBlob));
     if (sChunk.nByte > 0) {
-      VmEvalChunk(pVm, pCtx, &sChunk, PH7_PHP_ONLY | PH7_PHP_EXPR, FALSE);
+      VmEvalChunk(pVm, pCtx, &sChunk, PH7_PHP_ONLY | PH7_PHP_EXPR, FALSE, VmCurrentFileIdx(pVm));
       /* Extract evaluation result */
       iResult = ph7_value_to_bool(pCtx->pRet);
     } else {
@@ -10295,18 +10445,16 @@ static int vm_builtin_assert(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   if (!iResult) {
     /* Assertion failed */
     if (iFlags & PH7_ASSERT_CALLBACK) {
-      static const SyString sFileName = { ":Memory", sizeof(":Memory") - 1 };
       ph7_value sFile, sLine;
       ph7_value *apCbArg[3];
-      SyString *pFile;
-      /* Extract the processed script */
-      pFile = (SyString *)SySetPeek(&pVm->aFiles);
-      if (pFile == 0) {
-        pFile = (SyString *)&sFileName;
+      SyString sFileName;
+      /* File and line of the assert() call */
+      if (SXRET_OK != PH7_VmCurrentFileName(pVm, &sFileName)) {
+        SyStringInitFromBuf(&sFileName, ":Memory", sizeof(":Memory") - 1);
       }
       /* Invoke the callback */
-      PH7_MemObjInitFromString(pVm, &sFile, pFile);
-      PH7_MemObjInitFromInt(pVm, &sLine, 0);
+      PH7_MemObjInitFromString(pVm, &sFile, &sFileName);
+      PH7_MemObjInitFromInt(pVm, &sLine, pVm->pCurInstr ? pVm->pCurInstr->nLine : 0);
       apCbArg[0] = &sFile;
       apCbArg[1] = &sLine;
       apCbArg[2] = pAssert;
@@ -10660,7 +10808,9 @@ static int vm_builtin_debug_backtrace(ph7_context *pCtx, int nArg, ph7_value **a
   ph7_value *pArray;
   ph7_class *pClass;
   ph7_value *pValue;
-  SyString *pFile;
+  SyString sFile;
+  sxu32 nLine;
+  sxi32 rcPos;
   /* Create a new array */
   pArray = ph7_context_new_array(pCtx);
   pValue = ph7_context_new_scalar(pCtx);
@@ -10705,15 +10855,12 @@ static int vm_builtin_debug_backtrace(ph7_context *pCtx, int nArg, ph7_value **a
       ph7_array_add_strkey_elem(pArray, "args", pArg);
     }
   }
-  ph7_value_int(pValue, 1);
-  /* Append the current line (which is always 1 since PH7 does not track
-   * line numbers at run-time. )
-   */
+  /* Current position in the user's code: line and file */
+  rcPos = VmUserPosition(pVm, &sFile, &nLine);
+  ph7_value_int(pValue, (int)nLine);
   ph7_array_add_strkey_elem(pArray, "line", pValue);
-  /* Current processed script */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
-  if (pFile) {
-    ph7_value_string(pValue, pFile->zString, (int)pFile->nByte);
+  if (rcPos == SXRET_OK) {
+    ph7_value_string(pValue, sFile.zString, (int)sFile.nByte);
     ph7_array_add_strkey_elem(pArray, "file", pValue);
     ph7_value_reset_string_cursor(pValue);
   }
@@ -10748,7 +10895,8 @@ static int VmMiniBacktrace(
   VmFrame *pFrame = pVm->pFrame;
   ph7_vm_func *pFunc;
   ph7_class *pClass;
-  SyString *pFile;
+  SyString sFile;
+  sxu32 nLine;
   /* Called function */
   while (pFrame->pParent && (pFrame->iFlags & VM_FRAME_EXCEPTION)) {
     /* Safely ignore the exception frame */
@@ -10763,12 +10911,14 @@ static int VmMiniBacktrace(
     SyBlobAppend(pOut, "Global scope", sizeof("Global scope") - 1);
   }
   SyBlobAppend(pOut, "]", sizeof(char));
-  /* Current processed script */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
-  if (pFile) {
+  /* Current position in the user's code */
+  if (SXRET_OK == VmUserPosition(pVm, &sFile, &nLine)) {
     SyBlobAppend(pOut, "[", sizeof(char));
     SyBlobAppend(pOut, "Processed file: ", sizeof("Processed file: ") - 1);
-    SyBlobAppend(pOut, pFile->zString, pFile->nByte);
+    SyBlobAppend(pOut, sFile.zString, sFile.nByte);
+    if (nLine > 0) {
+      SyBlobFormat(pOut, ":%u", nLine);
+    }
     SyBlobAppend(pOut, "]", sizeof(char));
   }
   /* Top class */
@@ -10919,14 +11069,15 @@ static sxi32 VmUncaughtException(
     int i,j;
     SyBlobInit(&Blob, &pVm->sAllocator);
 
-    SyString *pFile = (SyString *)SySetPeek(&pVm->aFiles);
+    SyString sFile;
 
 
     for (i = 1, pFrame = pVm->pFrame; pFrame->pParent != NULL; pFrame = pFrame->pParent, i++) {
 
       if (pFrame->nLine > 0) {
-        if (pFile)
-          SyBlobAppend(&Blob, pFile->zString, pFile->nByte);
+        /* Call site of this frame: file is per frame, a call may come from an included file */
+        if (SXRET_OK == PH7_VmFileName(pVm, pFrame->nFileIdx, &sFile))
+          SyBlobAppend(&Blob, sFile.zString, sFile.nByte);
         else
           SyBlobAppend(&Blob, "Line", sizeof("Line")-1);
         SyBlobFormat(&Blob, ":%u, ", pFrame->nLine );
@@ -10967,7 +11118,7 @@ static sxi32 VmUncaughtException(
     }
 
     SyBlobAppend(&Blob, " GLOBAL FRAME CONTEXT\r\n", sizeof(" GLOBAL FRAME CONTEXT\r\n")-1);
-    VmErrorFormat(pVm, PH7_CTX_ERR,"%u: Uncaught exception '%z' in the '%z' frame context\r\n"
+    VmErrorFormatAt(pVm, PH7_CTX_ERR, pVm->nExceptFileIdx, "%u: Uncaught exception '%z' in the '%z' frame context\r\n"
                                        " ---- Call stack (GDB order): ---- \r\n"
                                        "%.*s\r\n",
                                         pVm->nExceptLine,
@@ -11074,7 +11225,7 @@ static sxi32 VmThrowException(
     /* Create a private frame first */
     /* TODO: must be a valid line number here:
      */
-    rc = VmEnterFrame(pVm, 0, 0,0, &pFrame); 
+    rc = VmEnterFrame(pVm, 0, 0, 0, 0, &pFrame); 
     if (rc == SXRET_OK) {
       /* Mark as catch frame */
       ph7_value *pObj = VmExtractMemObj(pVm, &pCatch->sThis, FALSE, TRUE);
@@ -11707,7 +11858,8 @@ static sxi32 VmEvalChunk(
   ph7_context *pCtx, /* Call Context */
   SyString *pChunk,  /* PHP chunk to evaluate */
   int iFlags,        /* Compile flag */
-  int bTrueReturn    /* TRUE to return execution result */
+  int bTrueReturn,   /* TRUE to return execution result */
+  sxu16 nFileIdx     /* File the chunk belongs to (literal index), 0 == unknown */
 ) {
   SySet *pByteCode, aByteCode;
   ProcConsumer xErr = 0;
@@ -11726,7 +11878,7 @@ static sxi32 VmEvalChunk(
   pByteCode = pVm->pByteContainer;
   pVm->pByteContainer = &aByteCode;
   /* Compile the chunk */
-  PH7_CompileScript(pVm, pChunk, iFlags);
+  PH7_CompileScript(pVm, pChunk, iFlags, nFileIdx);
   if (pVm->sCodeGen.nErr > 0) {
     /* Compilation error,return false */
     if (pCtx) {
@@ -11797,58 +11949,69 @@ static int vm_builtin_eval(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     return SXRET_OK;
   }
   /* Eval the chunk */
-  VmEvalChunk(pCtx->pVm, &(*pCtx), &sChunk, PH7_PHP_ONLY, FALSE);
+  VmEvalChunk(pCtx->pVm, &(*pCtx), &sChunk, PH7_PHP_ONLY, FALSE, VmCurrentFileIdx(pCtx->pVm));
   return SXRET_OK;
 }
 /*
- * Check if a file path is already included.
+ * Register a source file: main script, include/require.
+ *
+ * The path becomes a string literal (PH7_GenFileLiteral()), its index is returned in
+ * *pFileIdx and goes into every instruction compiled from that file. No copy of
+ * the path is made: the literal is the only one.
+ *
+ * pVm->aIncluded keeps the literal indices of all registered files: this is what
+ * include_once/require_once and get_included_files() look at. Identical paths share
+ * one literal, so a plain integer compare is enough.
+ *
+ * *pNew (may be NULL) is set to 1 when the file is seen for the first time, 0 otherwise.
+ * Return SXRET_OK, or the error code of PH7_GenFileLiteral() (*pFileIdx is 0 then).
  */
-static int VmIsIncludedFile(ph7_vm *pVm, SyString *pFile) {
-  SyString *aEntries;
+PH7_PRIVATE sxi32 PH7_VmRegisterFile(ph7_vm *pVm, const SyString *pPath, sxu16 *pFileIdx, int *pNew) {
+  const sxu16 *aIncluded;
+  sxu16 nFileIdx;
   sxu32 n;
-  aEntries = (SyString *)SySetBasePtr(&pVm->aIncluded);
-  /* Perform a linear search */
+  sxi32 rc;
+
+  if (pNew) {
+    *pNew = 0;
+  }
+  rc = PH7_GenFileLiteral(&pVm->sCodeGen, pPath, &nFileIdx);
+  *pFileIdx = nFileIdx;
+  if (rc != SXRET_OK) {
+    return rc;
+  }
+
+  /* Seen before? */
+  aIncluded = (const sxu16 *)SySetBasePtr(&pVm->aIncluded);
   for (n = 0; n < SySetUsed(&pVm->aIncluded); ++n) {
-    if (SyStringCmp(pFile, &aEntries[n], SyMemcmp) == 0) {
-      /* Already included */
-      return TRUE;
+    if (aIncluded[n] == nFileIdx) {
+      return SXRET_OK;
     }
   }
-  return FALSE;
+
+  /* First time */
+  rc = SySetPut(&pVm->aIncluded, (const void *)&nFileIdx);
+  if (rc != SXRET_OK) {
+    return rc;
+  }
+  if (pNew) {
+    *pNew = 1;
+  }
+  return SXRET_OK;
 }
 /*
- * Push a file path in the appropriate VM container.
+ * Name of the main script: the first file registered (ProcessScript() in api.c does it
+ * before compiling, includes come later at run time).
+ * SXERR_NOTFOUND if the script was not compiled from a file (ph7_compile(), ph7_compile_v2()).
  */
-PH7_PRIVATE sxi32 PH7_VmPushFilePath(ph7_vm *pVm, const char *zPath, int nLen, sxu8 bMain, sxi32 *pNew) {
-  SyString sPath;
-  char *zDup;
-  sxi32 rc;
-  if (nLen < 0) {
-    nLen = SyStrlen(zPath);
+PH7_PRIVATE sxi32 PH7_VmMainFileName(ph7_vm *pVm, SyString *pName) {
+  const sxu16 *aIncluded;
+
+  if (SySetUsed(&pVm->aIncluded) < 1) {
+    return SXERR_NOTFOUND;
   }
-  /* Duplicate the file path first */
-  zDup = SyMemBackendStrDup(&pVm->sAllocator, zPath, nLen);
-  if (zDup == 0) {
-    return SXERR_MEM;
-  }
-  /* Install the file path */
-  SyStringInitFromBuf(&sPath, zDup, nLen);
-  if (!bMain) {
-    if (VmIsIncludedFile(pVm, &sPath)) {
-      /* Already included */
-      *pNew = 0;
-    } else {
-      /* Insert in the corresponding container */
-      rc = SySetPut(&pVm->aIncluded, (const void *)&sPath);
-      if (rc != SXRET_OK) {
-        SyMemBackendFree(&pVm->sAllocator, zDup);
-        return rc;
-      }
-      *pNew = 1;
-    }
-  }
-  SySetPut(&pVm->aFiles, (const void *)&sPath);
-  return SXRET_OK;
+  aIncluded = (const sxu16 *)SySetBasePtr(&pVm->aIncluded);
+  return PH7_VmFileName(pVm, aIncluded[0], pName);
 }
 /*
  * Compile and Execute a PHP script at run-time.
@@ -11873,6 +12036,8 @@ static sxi32 VmExecIncludedFile(
   SyBlob sContents;
   void *pHandle;
   ph7_vm *pVm;
+  SyString sFile;
+  sxu16 nFileIdx;
   int isNew;
 
   /* Initialize fields */
@@ -11885,11 +12050,22 @@ static sxi32 VmExecIncludedFile(
    * Open the file or the URL [i.e: http://ph7.symisc.net/example/hello.php"] 
    * in a read-only mode.
    */
-  pHandle = PH7_StreamOpenHandle(pVm, pStream, pPath->zString, PH7_IO_OPEN_RDONLY, TRUE, 0, TRUE, &isNew);
+  pHandle = PH7_StreamOpenHandle(pVm, pStream, pPath->zString, PH7_IO_OPEN_RDONLY, TRUE, 0);
   if (pHandle == 0) {
     return SXERR_IO;
   }
-  rc = SXRET_OK; /* Stupid cc warning */
+  /* Register the file as requested (device prefix stripped, include path not prepended):
+   * this name is what __FILE__, errors and get_included_files() show
+   */
+  SyStringInitFromBuf(&sFile, pPath->zString, SyStrlen(pPath->zString));
+  rc = PH7_VmRegisterFile(pVm, &sFile, &nFileIdx, &isNew);
+  if (rc != SXRET_OK) {
+    VmErrorFormat(pVm, PH7_CTX_ERR, "include: can not register file '%z' (%s)", &sFile,
+                  rc == SXERR_ORANGE ? "too many literals" : "out of memory");
+    PH7_StreamCloseHandle(pStream, pHandle);
+    SyBlobRelease(&sContents);
+    return rc;
+  }
   if (IncludeOnce && !isNew) {
     /* Already included */
     rc = SXERR_EXISTS;
@@ -11902,13 +12078,9 @@ static sxi32 VmExecIncludedFile(
       SyString sScript;
       /* Compile and execute the script */
       SyStringInitFromBuf(&sScript, SyBlobData(&sContents), SyBlobLength(&sContents));
-      VmEvalChunk(pCtx->pVm, &(*pCtx), &sScript, 0, TRUE);
-    } else {
+      VmEvalChunk(pCtx->pVm, &(*pCtx), &sScript, 0, TRUE, nFileIdx);
     }
   }
-  /* Pop from the set of included file */
-
-  (void)SySetPop(&pVm->aFiles);
   /* Close the handle */
   PH7_StreamCloseHandle(pStream, pHandle);
   /* Release the working buffer */
@@ -11961,9 +12133,11 @@ static int vm_builtin_get_include_path(ph7_context *pCtx, int nArg, ph7_value **
  *  Included paths as a string
  */
 static int vm_builtin_get_included_files(ph7_context *pCtx, int nArg, ph7_value **apArg) {
-  SySet *pFiles = &pCtx->pVm->aFiles;
+  ph7_vm *pVm = pCtx->pVm;
+  const sxu16 *aIncluded;
   ph7_value *pArray, *pWorker;
-  SyString *pEntry;
+  SyString sEntry, *pEntry = &sEntry;
+  sxu32 n;
   int c, d;
   /* Create an array and a working value */
   pArray = ph7_context_new_array(pCtx);
@@ -11976,11 +12150,14 @@ static int vm_builtin_get_included_files(ph7_context *pCtx, int nArg, ph7_value 
     return PH7_OK;
   }
   c = d = '/';
-  /* Iterate throw entries */
-  SySetResetCursor(pFiles);
-  while (SXRET_OK == SySetGetNextEntry(pFiles, (void **)&pEntry)) {
+  /* All the files seen so far: main script and every include/require */
+  aIncluded = (const sxu16 *)SySetBasePtr(&pVm->aIncluded);
+  for (n = 0; n < SySetUsed(&pVm->aIncluded); ++n) {
     const char *zBase, *zEnd;
     int iLen;
+    if (SXRET_OK != PH7_VmFileName(pVm, aIncluded[n], pEntry)) {
+      continue;
+    }
     /* reset the string cursor */
     ph7_value_reset_string_cursor(pWorker);
     /* Extract base name */
@@ -13359,32 +13536,38 @@ struct ph7_xml_engine {
   ph7_value aCB[XML_TOTAL_HANDLER]; /* User-defined callbacks */
   ph7_value sParserValue;           /* ph7_value holding this instance which is forwarded
                 * as the first argument to the user callbacks.
+                * WEAK: it does not hold a reference to the resource (it would never die
+                * otherwise), so it must never be released or converted. Callbacks get
+                * a counted copy of it.
                 */
   int ns_sep;                       /* Namespace separator */
   SyBlob sErr;                      /* Error message consumer */
   sxi32 iErrCode;                   /* Last error code */
   sxi32 iNest;                      /* Nesting level */
   sxu32 nLine;                      /* Last processed line */
-  sxu32 nMagic;                     /* Magic number so that we avoid misuse  */
 };
+/* Resource type (ph7_resource magic). ph7_xml_engine lives in the resource user data */
 #define XML_ENGINE_MAGIC 0x851EFC52
-#define IS_INVALID_XML_ENGINE(XML) (XML == 0 || (XML)->nMagic != XML_ENGINE_MAGIC)
+/* ph7_value_to_resource_data() returned NULL: not an XML parser, or a freed one */
+#define IS_INVALID_XML_ENGINE(XML) ((XML) == 0)
+static void VmXMLEngineDestroy(ph7_vm *pVm, ph7_resource *pRes);
 /* 
  * Allocate and initialize an XML engine.
+ * Return the resource (one reference, owned by the caller) or NULL if out of memory.
  */
-static ph7_xml_engine *VmCreateXMLEngine(ph7_context *pCtx, int process_ns, int ns_sep) {
+static ph7_resource *VmCreateXMLEngine(ph7_context *pCtx, int process_ns, int ns_sep) {
   ph7_xml_engine *pEngine;
   ph7_vm *pVm = pCtx->pVm;
+  ph7_resource *pRes;
   ph7_value *pValue;
   sxu32 n;
-  /* Allocate a new instance */
-  pEngine = (ph7_xml_engine *)SyMemBackendAlloc(&pVm->sAllocator, sizeof(ph7_xml_engine));
-  if (pEngine == 0) {
+  /* Allocate a new instance (zeroed) */
+  pRes = ph7_resource_new(pVm, sizeof(ph7_xml_engine), XML_ENGINE_MAGIC, VmXMLEngineDestroy);
+  if (pRes == 0) {
     /* Out of memory */
     return 0;
   }
-  /* Zero the structure */
-  SyZero(pEngine, sizeof(ph7_xml_engine));
+  pEngine = (ph7_xml_engine *)ph7_resource_blob(pRes);
   /* Initialize fields */
   pEngine->pVm = pVm;
   pEngine->pCtx = 0;
@@ -13397,30 +13580,32 @@ static ph7_xml_engine *VmCreateXMLEngine(ph7_context *pCtx, int process_ns, int 
     /* NULLIFY the array entries,until someone register an event handler */
     PH7_MemObjInit(pVm, pValue);
   }
-  ph7_value_resource(&pEngine->sParserValue, pEngine);
+  /* Weak self reference (no ph7_resource_ref()), see sParserValue */
+  pEngine->sParserValue.x.pOther = pRes;
+  MemObjSetType(&pEngine->sParserValue, MEMOBJ_RES);
+  /* Not a variable: a by-reference callback parameter must not alias slot 0 of aMemObj */
+  pEngine->sParserValue.nIdx = SXU32_HIGH;
   pEngine->iErrCode = SXML_ERROR_NONE;
-  /* Finally set the magic number */
-  pEngine->nMagic = XML_ENGINE_MAGIC;
-  return pEngine;
+  return pRes;
 }
 /*
- * Release an XML engine.
+ * Destructor of an XML engine resource: xml_parser_free() or the last reference dropped.
+ * The memory is released by the caller.
  */
-static void VmReleaseXMLEngine(ph7_xml_engine *pEngine) {
-  ph7_vm *pVm = pEngine->pVm;
+static void VmXMLEngineDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  ph7_xml_engine *pEngine = (ph7_xml_engine *)ph7_resource_blob(pRes);
   ph7_value *pValue;
   sxu32 n;
   /* Release fields */
   SyBlobRelease(&pEngine->sErr);
   SyXMLParserRelease(&pEngine->sParser);
-  PH7_MemObjRelease(&pEngine->sParserValue);
+  /* sParserValue is a weak reference: forget it, do not release it */
+  MemObjSetType(&pEngine->sParserValue, MEMOBJ_NULL);
+  SXUNUSED(pVm);
   for (n = 0; n < SX_ARRAYSIZE(pEngine->aCB); ++n) {
     pValue = &pEngine->aCB[n];
     PH7_MemObjRelease(pValue);
   }
-  pEngine->nMagic = 0x2621;
-  /* Finally,release the whole instance */
-  SyMemBackendFree(&pVm->sAllocator, pEngine);
 }
 /*
  * resource xml_parser_create([ string $encoding ])
@@ -13432,7 +13617,7 @@ static void VmReleaseXMLEngine(ph7_xml_engine *pEngine) {
  *  Returns a resource handle for the new XML parser.
  */
 static int vm_builtin_xml_parser_create(ph7_context *pCtx, int nArg, ph7_value **apArg) {
-  ph7_xml_engine *pEngine;
+  ph7_resource *pEngine;
   /* Allocate a new instance */
   pEngine = VmCreateXMLEngine(&(*pCtx), 0, ':');
   if (pEngine == 0) {
@@ -13443,7 +13628,7 @@ static int vm_builtin_xml_parser_create(ph7_context *pCtx, int nArg, ph7_value *
     SXUNUSED(apArg);
     return PH7_OK;
   }
-  /* Return the engine as a resource */
+  /* Return the engine as a resource (the result takes our reference) */
   ph7_result_resource(pCtx, pEngine);
   return PH7_OK;
 }
@@ -13459,7 +13644,7 @@ static int vm_builtin_xml_parser_create(ph7_context *pCtx, int nArg, ph7_value *
  *  Returns a resource handle for the new XML parser.
  */
 static int vm_builtin_xml_parser_create_ns(ph7_context *pCtx, int nArg, ph7_value **apArg) {
-  ph7_xml_engine *pEngine;
+  ph7_resource *pEngine;
   int ns_sep = ':';
   if (nArg > 1 && ph7_value_is_string(apArg[1])) {
     const char *zSep = ph7_value_to_string(apArg[1], 0);
@@ -13475,7 +13660,7 @@ static int vm_builtin_xml_parser_create_ns(ph7_context *pCtx, int nArg, ph7_valu
     ph7_result_null(pCtx);
     return PH7_OK;
   }
-  /* Return the engine as a resource */
+  /* Return the engine as a resource (the result takes our reference) */
   ph7_result_resource(pCtx, pEngine);
   return PH7_OK;
 }
@@ -13497,14 +13682,24 @@ static int vm_builtin_xml_parser_free(ph7_context *pCtx, int nArg, ph7_value **a
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  /* Safely release the engine */
-  VmReleaseXMLEngine(pEngine);
+  if (pEngine->iNest > 0) {
+    /* Called from a handler while xml_parse() is running: the parser is in use */
+    ph7_context_throw_error_format(pCtx, PH7_CTX_WARNING,
+                                   "%s: parser is busy, call it after xml_parse() returns",
+                                   ph7_function_name(pCtx));
+    ph7_result_bool(pCtx, 0);
+    return PH7_OK;
+  }
+  /* Release the engine now (VmXMLEngineDestroy()). The resource itself lives until
+   * the last variable holding it is gone.
+   */
+  ph7_resource_close(pCtx->pVm, ph7_value_to_resource(apArg[0]));
   /* Return TRUE */
   ph7_result_bool(pCtx, 1);
   return PH7_OK;
@@ -13552,7 +13747,7 @@ static int vm_builtin_xml_set_element_handler(ph7_context *pCtx, int nArg, ph7_v
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13600,7 +13795,7 @@ static int vm_builtin_xml_set_character_data_handler(ph7_context *pCtx, int nArg
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13642,7 +13837,7 @@ static int vm_builtin_xml_set_default_handler(ph7_context *pCtx, int nArg, ph7_v
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13683,7 +13878,7 @@ static int vm_builtin_xml_set_end_namespace_decl_handler(ph7_context *pCtx, int 
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13726,7 +13921,7 @@ static int vm_builtin_xml_set_start_namespace_decl_handler(ph7_context *pCtx, in
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13769,7 +13964,7 @@ static int vm_builtin_xml_set_processing_instruction_handler(ph7_context *pCtx, 
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13819,7 +14014,7 @@ static int vm_builtin_xml_set_unparsed_entity_decl_handler(ph7_context *pCtx, in
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13867,7 +14062,7 @@ static int vm_builtin_xml_set_notation_decl_handler(ph7_context *pCtx, int nArg,
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13918,7 +14113,7 @@ static int vm_builtin_xml_set_external_entity_ref_handler(ph7_context *pCtx, int
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13951,7 +14146,7 @@ static int vm_builtin_xml_get_current_line_number(ph7_context *pCtx, int nArg, p
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -13982,7 +14177,7 @@ static int vm_builtin_xml_get_current_byte_index(ph7_context *pCtx, int nArg, ph
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -14022,7 +14217,7 @@ static int vm_builtin_xml_set_object(ph7_context *pCtx, int nArg, ph7_value **ap
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -14057,7 +14252,7 @@ static int vm_builtin_xml_get_current_column_number(ph7_context *pCtx, int nArg,
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -14095,7 +14290,7 @@ static int vm_builtin_xml_get_error_code(ph7_context *pCtx, int nArg, ph7_value 
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -14455,7 +14650,7 @@ static int vm_builtin_xml_parse(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
 
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     //puts("Err2");
@@ -14531,7 +14726,7 @@ static int vm_builtin_xml_parser_set_option(ph7_context *pCtx, int nArg, ph7_val
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);
@@ -14562,7 +14757,7 @@ static int vm_builtin_xml_parser_get_option(ph7_context *pCtx, int nArg, ph7_val
     return PH7_OK;
   }
   /* Point to the XML engine */
-  pEngine = (ph7_xml_engine *)ph7_value_to_resource(apArg[0]);
+  pEngine = (ph7_xml_engine *)ph7_value_to_resource_data(apArg[0], XML_ENGINE_MAGIC);
   if (IS_INVALID_XML_ENGINE(pEngine)) {
     /* Corrupt engine,return FALSE */
     ph7_result_bool(pCtx, 0);

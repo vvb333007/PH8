@@ -175,7 +175,9 @@ static sxi64 MemObjIntValue(ph7_value *pObj) {
     PH7_MemObjRelease(&sResult);
     return iVal;
   } else if (iFlags & MEMOBJ_RES) {
-    return pObj->x.pOther != 0;
+    /* The value is being converted: drop its reference to the resource */
+    ph7_resource_release(pObj->pVm, (ph7_resource *)pObj->x.pOther);
+    return 1;
   }
   /* CANT HAPPEN */
   return 0;
@@ -242,7 +244,9 @@ static ph7_real MemObjRealValue(ph7_value *pObj) {
     PH7_MemObjRelease(&sResult);
     return rVal;
   } else if (iFlags & MEMOBJ_RES) {
-    return (ph7_real)(pObj->x.pOther != 0);
+    /* The value is being converted: drop its reference to the resource */
+    ph7_resource_release(pObj->pVm, (ph7_resource *)pObj->x.pOther);
+    return (ph7_real)1;
   }
   /* NOT REACHED  */
   return 0;
@@ -408,7 +412,9 @@ static sxi32 MemObjBooleanValue(ph7_value *pObj) {
     PH7_MemObjRelease(&sResult);
     return iVal;
   } else if (iFlags & MEMOBJ_RES) {
-    return pObj->x.pOther != 0;
+    /* The value is being converted: drop its reference to the resource */
+    ph7_resource_release(pObj->pVm, (ph7_resource *)pObj->x.pOther);
+    return 1;
   }
   /* NOT REACHED */
   return 0;
@@ -494,10 +500,19 @@ PH7_PRIVATE sxi32 PH7_MemObjToBool(ph7_value *pObj) {
 PH7_PRIVATE sxi32 PH7_MemObjToString(ph7_value *pObj) {
   sxi32 rc = SXRET_OK;
   if ((pObj->iFlags & MEMOBJ_STRING) == 0) {
+    ph7_resource *pRes = 0;
+    if (pObj->iFlags & MEMOBJ_RES) {
+      /* MemObjStringValue() does not touch resources: it is also used by the dumper */
+      pRes = (ph7_resource *)pObj->x.pOther;
+    }
     /* Perform the conversion */
     SyBlobReset(&pObj->sBlob); /* Reset the internal buffer */
     rc = MemObjStringValue(&pObj->sBlob, &(*pObj), TRUE);
     MemObjSetType(pObj, MEMOBJ_STRING);
+    if (pRes) {
+      /* The value is a string now: drop its reference to the resource */
+      ph7_resource_release(pObj->pVm, pRes);
+    }
   }
   return rc;
 }
@@ -564,13 +579,37 @@ PH7_PRIVATE sxi32 PH7_MemObjToHashmap(ph7_value *pObj) {
        *   and the value of the scalar which was converted.
        */
       if (pObj->iFlags & MEMOBJ_OBJ) {
-        /* Object cast */
-        PH7_ClassInstanceToHashmap((ph7_class_instance *)pObj->x.pOther, pMap);
+        ph7_class_instance *pThis = (ph7_class_instance *)pObj->x.pOther;
+        ph7_value sResult;
+        sxi32 rc;
+        /* Invoke the [__toArray()] magic method if available */
+        PH7_MemObjInit(pObj->pVm, &sResult);
+        rc = MemObjCallClassCastMethod(pObj->pVm, pThis, "__toArray", sizeof("__toArray") - 1, &sResult);
+        if (rc == SXRET_OK && (sResult.iFlags & MEMOBJ_HASHMAP)) {
+          /* Use the returned array
+           */
+          PH7_HashmapUnref(pMap);
+          pMap = (ph7_hashmap *)sResult.x.pOther;
+          MemObjSetType(&sResult, MEMOBJ_NULL);
+        } else {
+          if (rc == SXRET_OK) {
+            PH7_VmThrowError(pObj->pVm, 0, PH7_CTX_WARNING,
+                             "__toArray() must return an array, using the object attributes instead");
+          }
+          /* Fallback */
+          PH7_ClassInstanceToHashmap(pThis, pMap);
+        }
+        PH7_MemObjRelease(&sResult);
+        /* The value is an array now: drop its reference to the object */
+        PH7_ClassInstanceUnref(pThis);
       } else {
         /* Insert a single element */
         PH7_HashmapInsert(pMap, 0 /* Automatic index assign */, &(*pObj));
       }
       SyBlobRelease(&pObj->sBlob);
+    } else if (pObj->iFlags & MEMOBJ_RES) {
+      /* The value is an (empty) array now: drop its reference to the resource */
+      ph7_resource_release(pObj->pVm, (ph7_resource *)pObj->x.pOther);
     }
     /* Invalidate any prior representation */
     MemObjSetType(pObj, MEMOBJ_HASHMAP);
@@ -1050,6 +1089,7 @@ PH7_PRIVATE sxi32 PH7_MemObjStringFormat(ph7_value *pObj,const char *zFormat,va_
  */
 PH7_PRIVATE sxi32 PH7_MemObjStore(ph7_value *pSrc, ph7_value *pDest) {
   ph7_class_instance *pObj = 0;
+  ph7_resource *pRes = 0;
   ph7_hashmap *pMap = 0;
   sxi32 rc;
   if ((pSrc->iFlags & MEMOBJ_NULL) == 0) {
@@ -1063,6 +1103,9 @@ PH7_PRIVATE sxi32 PH7_MemObjStore(ph7_value *pSrc, ph7_value *pDest) {
 #if ADDREFLOG
       fprintf(stderr,"iRef++ (%u) after MemObjStore()\n", ((ph7_class_instance *)pSrc->x.pOther)->iRef);
 #endif
+    } else if (pSrc->iFlags & MEMOBJ_RES) {
+      /* Increment reference count */
+      ph7_resource_ref((ph7_resource *)pSrc->x.pOther);
     }
   }
 
@@ -1071,6 +1114,8 @@ PH7_PRIVATE sxi32 PH7_MemObjStore(ph7_value *pSrc, ph7_value *pDest) {
       pMap = (ph7_hashmap *)pDest->x.pOther;
     } else if (pDest->iFlags & MEMOBJ_OBJ) {
       pObj = (ph7_class_instance *)pDest->x.pOther;
+    } else if (pDest->iFlags & MEMOBJ_RES) {
+      pRes = (ph7_resource *)pDest->x.pOther;
     }
   }
 
@@ -1089,6 +1134,8 @@ PH7_PRIVATE sxi32 PH7_MemObjStore(ph7_value *pSrc, ph7_value *pDest) {
     PH7_HashmapUnref(pMap);
   } else if (pObj) {
     PH7_ClassInstanceUnref(pObj);
+  } else if (pRes) {
+    ph7_resource_release(pDest->pVm, pRes);
   }
   return rc;
 }
@@ -1109,6 +1156,9 @@ PH7_PRIVATE sxi32 PH7_MemObjLoad(ph7_value *pSrc, ph7_value *pDest) {
 #if ADDREFLOG
     fprintf(stderr,"iRef++ (%u) after MemObjLoad()\n",((ph7_class_instance *)pSrc->x.pOther)->iRef);
 #endif
+  } else if (  (pSrc->iFlags & (MEMOBJ_RES | MEMOBJ_NULL)) == MEMOBJ_RES)  {
+    /* Increment reference count */
+    ph7_resource_ref((ph7_resource *)pSrc->x.pOther);
   }
   if (SyBlobLength(&pDest->sBlob) > 0) {
     SyBlobRelease(&pDest->sBlob);
@@ -1129,6 +1179,8 @@ PH7_PRIVATE sxi32 PH7_MemObjRelease(ph7_value *pObj) {
       PH7_HashmapUnref((ph7_hashmap *)pObj->x.pOther);
     } else if (pObj->iFlags & MEMOBJ_OBJ) {
       PH7_ClassInstanceUnref((ph7_class_instance *)pObj->x.pOther);
+    } else if (pObj->iFlags & MEMOBJ_RES) {
+      ph7_resource_release(pObj->pVm, (ph7_resource *)pObj->x.pOther);
     }
     /* Release the internal buffer */
     SyBlobRelease(&pObj->sBlob);
@@ -1215,6 +1267,10 @@ PH7_PRIVATE sxi32 PH7_MemObjCmp(ph7_value *pObj1, ph7_value *pObj2, int bStrict,
       /* Not of the same type */
       return 1;
     }
+  }
+  if ((pObj1->iFlags & MEMOBJ_RES) && (pObj2->iFlags & MEMOBJ_RES)) {
+    /* Two resources are equal only if they are the same resource */
+    return (pObj1->x.pOther == pObj2->x.pOther) ? 0 : 1;
   }
   /* Combine flag together */
   iComb = pObj1->iFlags | pObj2->iFlags;

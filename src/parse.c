@@ -204,6 +204,7 @@ static const ph7_expr_op aOpTable[] = {
   { { "~", sizeof(char) }, EXPR_OP_BITNOT, 4, EXPR_OP_ASSOC_RIGHT, PH7_OP_BITNOT },
   { { "!", sizeof(char) }, EXPR_OP_LOGNOT, 4, EXPR_OP_ASSOC_RIGHT, PH7_OP_LNOT },
   { { "@", sizeof(char) }, EXPR_OP_ALT, 4, EXPR_OP_ASSOC_RIGHT, PH7_OP_ERR_CTRL },
+//{ { "sqrt", sizeof("sqrt") - 1 }, EXPR_OP_ROOT, 7, EXPR_OP_ASSOC_RIGHT, PH7_OP_ROOT },    // sqrt 9 == 3
 
 #if PH7_ENABLE_MATH_FUNC
 #if 0
@@ -256,7 +257,7 @@ static const ph7_expr_op aOpTable[] = {
 #if 0
    /* mathlib operators, non-associative */
   { { "log", sizeof("log") - 1 }, EXPR_OP_LOG, 7, EXPR_OP_NON_ASSOC, PH7_OP_LOG },        // 2 log 16 == 4
-  { { "root", sizeof("root") - 1 }, EXPR_OP_ROOT, 7, EXPR_OP_NON_ASSOC, PH7_OP_ROOT },    // 3 root -8 == -2
+  { { "sqrt", sizeof("sqrt") - 1 }, EXPR_OP_ROOT, 7, EXPR_OP_NON_ASSOC, PH7_OP_ROOT },    // 3 sqrt -8 == -2
   { { "invroot", sizeof("invroot") - 1 }, EXPR_OP_ROOT, 7, EXPR_OP_NON_ASSOC, PH7_OP_INVROOT },   // 3 root -8 == -0.5
   { { "gcd", sizeof("gcd") - 1 }, EXPR_OP_GCD, 7, EXPR_OP_NON_ASSOC, PH7_OP_GCD },        // 9 gcd 18 == 9
   { { "lcm", sizeof("lcm") - 1 }, EXPR_OP_LCM, 7, EXPR_OP_NON_ASSOC, PH7_OP_LCM },        // 16 lcd 32  == 2

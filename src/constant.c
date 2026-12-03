@@ -11,7 +11,7 @@
 
 #include "ph7int.h"
 
-/* TODO: refactor;
+/* TODO: refactor; create common handlers for numeric values, no point of having ten functions which just return the same constant
  */
 
 /* This file implement built-in constants for the PH7 engine.
@@ -139,44 +139,72 @@ static void PH7_ELINE_Const(ph7_value *pVal, void *pUserData) {
 }
 
 /*
+ * Make pVal a string which points to zString  (SXBLOB_RDONLY).
+ * Used by the file name constants below: the text sits in the literal table
+ * (aLitObj) or in memory 
+ */
+static void ConstStringView(ph7_value *pVal, const char *zString, sxu32 nByte) {
+
+  /* Drop the previous representation */
+  PH7_MemObjRelease(pVal);
+  SyBlobRelease(&pVal->sBlob);
+  SyBlobReadOnly(&pVal->sBlob, zString, nByte);
+  MemObjSetType(pVal, MEMOBJ_STRING);
+}
+/*
+ * __EFILE__
+ * Get file name where exception has occured
+ */
+static void PH7_EFILE_Const(ph7_value *pVal, void *pUserData) {
+  static const char zUnknown[] = ":MEMORY:";
+  ph7_vm *pVm = (ph7_vm *)pUserData;
+  SyString sFile;
+
+  if (SXRET_OK == PH7_VmExceptionFileName(pVm, &sFile)) {
+    /* Point straight into the literal table */
+    ConstStringView(pVal, sFile.zString, sFile.nByte);
+  } else {
+    /* Builtin code or no file at all */
+    ConstStringView(pVal, zUnknown, sizeof(zUnknown) - 1);
+  }
+}
+/*
  * __FILE__
- *  Path of the processed script.
+ *  Path of the file the constant is used in (file of the current instruction,
+ *  so it is right inside included files and functions defined there).
  */
 static void PH7_FILE_Const(ph7_value *pVal, void *pUserData) {
+  static const char zUnknown[] = ":MEMORY:";
   ph7_vm *pVm = (ph7_vm *)pUserData;
-  SyString *pFile;
-  /* Peek the top entry */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
-  if (pFile == 0) {
-    /* Expand the magic word: ":MEMORY:" */
-    ph7_value_string(pVal, ":MEMORY:", (int)sizeof(":MEMORY:") - 1);
+  SyString sFile;
+
+  if (SXRET_OK == PH7_VmCurrentFileName(pVm, &sFile)) {
+    ConstStringView(pVal, sFile.zString, sFile.nByte);
   } else {
-    ph7_value_string(pVal, pFile->zString, pFile->nByte);
+    /* Expand the magic word: ":MEMORY:" */
+    ConstStringView(pVal, zUnknown, sizeof(zUnknown) - 1);
   }
 }
 /*
  * __DIR__
- *  Directory holding the processed script.
+ *  Directory holding the file the constant is used in.
+ *  PH7_ExtractDirName() returns either a prefix of the path or a static "." / "/",
+ *  so no copy is needed here either.
  */
 static void PH7_DIR_Const(ph7_value *pVal, void *pUserData) {
+  static const char zUnknown[] = ":MEMORY:";
   ph7_vm *pVm = (ph7_vm *)pUserData;
-  SyString *pFile;
-  /* Peek the top entry */
-  pFile = (SyString *)SySetPeek(&pVm->aFiles);
-  if (pFile == 0) {
+  SyString sFile;
+  const char *zDir;
+  int nLen;
+
+  if (SXRET_OK != PH7_VmCurrentFileName(pVm, &sFile)) {
     /* Expand the magic word: ":MEMORY:" */
-    ph7_value_string(pVal, ":MEMORY:", (int)sizeof(":MEMORY:") - 1);
-  } else {
-    if (pFile->nByte > 0) {
-      const char *zDir;
-      int nLen;
-      zDir = PH7_ExtractDirName(pFile->zString, (int)pFile->nByte, &nLen);
-      ph7_value_string(pVal, zDir, nLen);
-    } else {
-      /* Expand '.' as the current directory*/
-      ph7_value_string(pVal, ".", (int)sizeof(char));
-    }
+    ConstStringView(pVal, zUnknown, sizeof(zUnknown) - 1);
+    return;
   }
+  zDir = PH7_ExtractDirName(sFile.zString, (int)sFile.nByte, &nLen);
+  ConstStringView(pVal, zDir, (sxu32)nLen);
 }
 /*
  * PHP_SHLIB_SUFFIX
@@ -1177,8 +1205,12 @@ static void PH7_GLOB_ERR_Const(ph7_value *pVal, void *pUserData) {
  */
 static void PH7_STDIN_Const(ph7_value *pVal, void *pUserData) {
   ph7_vm *pVm = (ph7_vm *)pUserData;
-  void *pResource;
+  ph7_resource *pResource;
   pResource = PH7_ExportStdin(pVm);
+  if (pResource) {
+    /* The VM keeps its own reference, pVal gets a new one */
+    ph7_resource_ref(pResource);
+  }
   ph7_value_resource(pVal, pResource);
 }
 /*
@@ -1187,8 +1219,12 @@ static void PH7_STDIN_Const(ph7_value *pVal, void *pUserData) {
  */
 static void PH7_STDOUT_Const(ph7_value *pVal, void *pUserData) {
   ph7_vm *pVm = (ph7_vm *)pUserData;
-  void *pResource;
+  ph7_resource *pResource;
   pResource = PH7_ExportStdout(pVm);
+  if (pResource) {
+    /* The VM keeps its own reference, pVal gets a new one */
+    ph7_resource_ref(pResource);
+  }
   ph7_value_resource(pVal, pResource);
 }
 /*
@@ -1197,8 +1233,12 @@ static void PH7_STDOUT_Const(ph7_value *pVal, void *pUserData) {
  */
 static void PH7_STDERR_Const(ph7_value *pVal, void *pUserData) {
   ph7_vm *pVm = (ph7_vm *)pUserData;
-  void *pResource;
+  ph7_resource *pResource;
   pResource = PH7_ExportStderr(pVm);
+  if (pResource) {
+    /* The VM keeps its own reference, pVal gets a new one */
+    ph7_resource_ref(pResource);
+  }
   ph7_value_resource(pVal, pResource);
 }
 /*
@@ -1709,6 +1749,7 @@ static const ph7_builtin_constant aBuiltIn[] = {
   { "__TIME__", PH7_TIME_Const },
   { "__DATE__", PH7_DATE_Const },
   { "__FILE__", PH7_FILE_Const },
+  { "__EFILE__", PH7_EFILE_Const },
   { "__ELINE__", PH7_ELINE_Const },
   { "__DIR__", PH7_DIR_Const },
   { "PHP_SHLIB_SUFFIX", PH7_PHP_SHLIB_SUFFIX_Const },

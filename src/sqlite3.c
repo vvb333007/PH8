@@ -2,8 +2,7 @@
  * PH7-ESP32 - embeddable PHP bytecode compiler & virtual machine,
  * ported and maintained for ESP32/FreeRTOS, Linux and Windows(Cygwin).
  *
- * Copyright (C) 2011-2018 Symisc Systems <http://ph7.symisc.net/>
- * Copyright (C) 2026-present Viacheslav Logunov <vvb333007@gmail.com>
+ * Copyright (C) 2026 Viacheslav Logunov <vvb333007@gmail.com>
  *
  * Licensed under the Symisc Public License (modified BSD with mandatory
  * source disclosure, clause 3); Full terms: see LICENSE. Contacts: see CONTACTS.
@@ -11,32 +10,36 @@
 
 #if PH7_ENABLE_SQLITE3
 /*
- * SQLite wrapper for PH8
+ * SQLite3 wrapper for PH8
  *
-
- * A database and  statement are passed to the script as resources. The SQLite3 / SQLite3Stmt /
- * SQLite3Result classes will be built on top of these functions
- * every method of the class maps to exactly one function here.
+ * A database and a statement are passed to the script as resources (ph7_resource). The SQLite3 /
+ * SQLite3Stmt / SQLite3Result classes are built on top of these functions:
+ * every method of the class maps to exactly one function here. Classes are implemented as extensions
+ * in 'Libraries/ext/sqlite3' 
  *
- *   1 Resources carry no type, so every structure starts with a magic number.
- *   2 All wrapper structures are allocated from the VM allocator (pVm->sAllocator),
- *     so the VM arena owns their memory.
-     3 Memory of SQLite  has its own global allocator (sqlite3_config()).
- *     Because of this every connection script opens must be closed before
- *     the script run ends. All handles are registered in a per-VM structure
- *     (ph7_sqlite) and ph7_sqlite_reset() closes everything script forgot
- *     to close.
- *   4 A closed handle is not freed at once (the script still holds the pointer).
- *     It is only marked as closed and freed in ph7_sqlite_reset().
+ *   1 Both handles are reference counted resources, the resource magic tells who is who;
+ *     PhSqliteDb/PhSqliteStmt live in the resource's aBlob; All allocated on VM arean
+ *
+ *   2 SQLite has its own global allocator (sqlite3_config()), so every connection must be
+ *     closed before the VM goes away. The resource destructors do it
+ *
+ *   3 sqlite3_close() / sqlite3_finalize() from the script close the handle at once
+ *     (via ph7_resource_close()). The resource stays allocated while the script still holds it,
+ *     but it is refused by every function (is in CLOSED state)
+ *
+ *   4 Statement holds a reference to its connection resource, so the connection memory
+ *     lives longer than statements. The connection is closed with sqlite3_close_v2(): if the script
+ *     closes it while statements are still alive, SQLite keeps it as a zombie
+ *
  *   5 Result rows are read with one row look-ahead: execute() makes the first
  *     sqlite3_step(), every fetch_array() returns the pending row and steps once
  *     more. This way execute() also works for INSERT/UPDATE statements.
  */
 
-#include "ph7int.h"  /* needed for the VM allocator: pVm->sAllocator */
+#include "ph7int.h"  /* pCtx->pVm */
 #include "sqlite3/sqlite3.h" /* SQLite3 library header */
 
-/* PH8's MemObj of 'resource' type carries no type of what it is under the hood */
+/* Resource types (ph7_resource magic) */
 enum {
   PH8_SQLITE_DB_MAGIC   = 0x53514C44u, /* 'SQLD' */
   PH8_SQLITE_STMT_MAGIC = 0x53514C53u, /* 'SQLS' */
@@ -50,151 +53,133 @@ enum {
   PH8_SQLITE_BOTH  = 3,
 };
 
-//typedef struct ph7_sqlite ph7_sqlite;
 typedef struct PhSqliteDb PhSqliteDb;
 typedef struct PhSqliteStmt PhSqliteStmt;
 
-/* SQLite3 statement resource 
-*/
-struct PhSqliteStmt {
-  unsigned int nMagic;
-  sqlite3_stmt *pStmt;  /* NULL when finalized */
-  PhSqliteDb *pOwner;
-  PhSqliteStmt *pNext;  /* next statement of the same connection */
-  int iStepRc;          /* result of the last sqlite3_step(): SQLITE_ROW means an unread row is pending */
-};
-
-/* SQLite3 DB resource 
+/* SQLite3 DB resource user data (PH8_SQLITE_DB_MAGIC)
 */
 struct PhSqliteDb {
-  unsigned int nMagic;
-  sqlite3 *pDb;         /* NULL when closed */
-  ph7_sqlite *pVm;
-  PhSqliteDb *pNext;    /* next connection of the same VM */
-  PhSqliteStmt *pFirstStmt;
+  sqlite3 *pDb;             /* NULL until opened */
 };
 
+/* SQLite3 statement resource user data (PH8_SQLITE_STMT_MAGIC)
+*/
+struct PhSqliteStmt {
+  sqlite3_stmt *pStmt;      /* NULL until prepared */
+  ph7_resource *pOwnerRes;  /* Connection resource, one reference held */
+  int iStepRc;              /* result of the last sqlite3_step(): SQLITE_ROW means an unread row is pending */
+};
+
+/* Per-VM state.
+ * Nothing to keep from now on; kept for ph7_sqlite_init(), ph7_sqlite_reset() and pVm->pSQLite 
+ * TODO: refactor; we do not need reset anymore: destructors do that
+ */
 struct ph7_sqlite {
-  PhSqliteDb *pFirstDb;
-  SyMemBackend *pAllocator; /* &pVm->sAllocator of the owning VM */
+  ph7_vm *pVm;
 };
 
 
-/* Handle management                                                        
- *  Finalize all statements of a connection and close it. The structures stay allocated.
-*/
-static void PhSqliteCloseDb(PhSqliteDb *pDb) {
+/* Handle management                                                        */
 
-  PhSqliteStmt *pStmt;
 
-  if (pDb->pDb == NULL) {
-    return;
+/* Destructor of a connection resource: sqlite3_close() or the last reference dropped */
+static void PhSqliteDbDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  PhSqliteDb *pDb = (PhSqliteDb *)ph7_resource_blob(pRes);
+
+  SXUNUSED(pVm);
+  if (pDb->pDb != NULL) {
+    /* _v2: if statements are still alive the connection becomes a zombie and is
+     * closed by SQLite when the last of them is finished
+     */
+    sqlite3_close_v2(pDb->pDb);
+    pDb->pDb = NULL;
   }
-  for (pStmt = pDb->pFirstStmt; pStmt != NULL; pStmt = pStmt->pNext) {
-    if (pStmt->pStmt != NULL) {
-      sqlite3_finalize(pStmt->pStmt);
-      pStmt->pStmt = NULL;
-    }
-  }
-  sqlite3_close(pDb->pDb);
-  pDb->pDb = NULL;
 }
 
-/* Allocate a zeroed chunk from the VM allocator 
-*/
-static void *PhSqliteAlloc(ph7_sqlite *pState, sxu32 nBytes) {
-  void *pMem = SyMemBackendPoolAlloc(pState->pAllocator, nBytes);
+/* 
+ * Destructor of a statement resource: sqlite3_finalize() or the last reference gone
+ */
+static void PhSqliteStmtDestroy(ph7_vm *pVm, ph7_resource *pRes) {
+  PhSqliteStmt *pStmt = (PhSqliteStmt *)ph7_resource_blob(pRes);
 
-  if (pMem != NULL) {
-    SyZero(pMem, nBytes);
+  if (pStmt->pStmt != NULL) {
+    sqlite3_finalize(pStmt->pStmt);
+    pStmt->pStmt = NULL;
   }
-  return pMem;
+  if (pStmt->pOwnerRes != NULL) {
+    ph7_resource_release(pVm, pStmt->pOwnerRes);
+    pStmt->pOwnerRes = NULL;
+  }
 }
 
-static void PhSqliteFree(ph7_sqlite *pState, void *pMem) {
-  SyMemBackendPoolFree(pState->pAllocator, pMem);
-}
-
-/* Create the per-VM state in the VM allocator 
+/* Connection of a live statement
 */
-static ph7_sqlite *PhSqliteVmCreate(ph7_vm *pVm) {
-
-  ph7_sqlite *pState = (ph7_sqlite *)SyMemBackendPoolAlloc(&pVm->sAllocator, sizeof(ph7_sqlite));
-
-  if (pState != NULL) {
-    pState->pFirstDb = NULL;
-    pState->pAllocator = &pVm->sAllocator;
-  }
-  return pState;
+static sqlite3 *PhSqliteStmtDb(PhSqliteStmt *pStmt) {
+  PhSqliteDb *pDb = (PhSqliteDb *)ph7_resource_blob(pStmt->pOwnerRes);
+  return pDb->pDb;
 }
 
 /*
- * Close and free every connection and statement the script opened.
- * The state itself stays valid, it belongs to the VM arena.
- * Call it when a script run finishes and before the VM is released.
+ * ph7_sqlite_reset() used to close every handle the script forgot to close. The resource
+ * destructors do it now, so there is nothing left to do. Kept for the callers, TODO: remove all references to this function
  */
 void ph7_sqlite_reset(ph7_sqlite *pState) {
-  PhSqliteDb *pDb;
-  PhSqliteDb *pNextDb;
-  PhSqliteStmt *pStmt;
-  PhSqliteStmt *pNextStmt;
-
-  if (pState == NULL) {
-    return;
-  }
-  for (pDb = pState->pFirstDb; pDb != NULL; pDb = pNextDb) {
-    pNextDb = pDb->pNext;
-    PhSqliteCloseDb(pDb);
-    for (pStmt = pDb->pFirstStmt; pStmt != NULL; pStmt = pNextStmt) {
-      pNextStmt = pStmt->pNext;
-      PhSqliteFree(pState, pStmt);
-    }
-    PhSqliteFree(pState, pDb);
-  }
-  pState->pFirstDb = NULL;
+  SXUNUSED(pState);
 }
 
-/* Get an open connection from an argument. Throws a warning and returns NULL if it is not one. */
+/* Get an open connection from the argument.
+ * Throws a warning and returns NULL if it is not one.
+*/
 static PhSqliteDb *PhSqliteGetDb(ph7_context *pCtx, ph7_value *pArg) {
+  ph7_resource *pRes;
   PhSqliteDb *pDb;
 
-  if (!ph7_value_is_resource(pArg)) {
+  pRes = ph7_value_to_resource(pArg);
+  if (pRes == NULL) {
     ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Expecting a database resource");
     return NULL;
   }
-  pDb = (PhSqliteDb *)ph7_value_to_resource(pArg);
-  if (pDb == NULL || pDb->nMagic != PH8_SQLITE_DB_MAGIC) {
-    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Not a database resource");
+  if (ph7_resource_is_closed(pRes)) {
+    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Database is already closed");
     return NULL;
   }
-  if (pDb->pDb == NULL) {
-    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Database is already closed");
+  pDb = (PhSqliteDb *)ph7_resource_data(pRes, PH8_SQLITE_DB_MAGIC);
+  if (pDb == NULL) {
+    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Not a database resource");
     return NULL;
   }
   return pDb;
 }
 
-/* Get a live statement from an argument */
+/* Get a live statement (of an open connection) from an argument
+*/
 static PhSqliteStmt *PhSqliteGetStmt(ph7_context *pCtx, ph7_value *pArg) {
+  ph7_resource *pRes;
   PhSqliteStmt *pStmt;
 
-  if (!ph7_value_is_resource(pArg)) {
+  pRes = ph7_value_to_resource(pArg);
+  if (pRes == NULL) {
     ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Expecting a statement resource");
     return NULL;
   }
-  pStmt = (PhSqliteStmt *)ph7_value_to_resource(pArg);
-  if (pStmt == NULL || pStmt->nMagic != PH8_SQLITE_STMT_MAGIC) {
+  if (ph7_resource_is_closed(pRes)) {
+    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Statement is already finalized");
+    return NULL;
+  }
+  pStmt = (PhSqliteStmt *)ph7_resource_data(pRes, PH8_SQLITE_STMT_MAGIC);
+  if (pStmt == NULL) {
     ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Not a statement resource");
     return NULL;
   }
-  if (pStmt->pStmt == NULL) {
-    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Statement is already finalized");
+  if (ph7_resource_is_closed(pStmt->pOwnerRes)) {
+    ph7_context_throw_error(pCtx, PH7_CTX_WARNING, "Database of this statement is already closed");
     return NULL;
   }
   return pStmt;
 }
 
-/* Return false when the script passed too few arguments */
+/* Return false when the script passed too few arguments
+*/
 static int PhSqliteCheckArgs(ph7_context *pCtx, int nArg, int nMinimum, const char *zFunc) {
   if (nArg < nMinimum) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_WARNING, "%s() expects at least %d argument(s)", zFunc, nMinimum);
@@ -207,7 +192,8 @@ static int PhSqliteCheckArgs(ph7_context *pCtx, int nArg, int nMinimum, const ch
 /* Value conversion                                                         */
 
 
-/* Store column iCol of the current row into a PH8 value, preserving the SQLite type */
+/* Store column iCol of the current row into a PH8 value, preserving the SQLite type
+*/
 static void PhSqliteColumnToValue(ph7_value *pValue, sqlite3_stmt *pStmt, int iCol) {
   const char *zData;
   int nBytes;
@@ -279,7 +265,7 @@ static int PhSqliteBindValue(sqlite3_stmt *pStmt, int iParam, ph7_value *pValue,
 
 /* resource|false sqlite3_open(string $zPath) */
 static int PH8_sqlite3_open(ph7_context *pCtx, int nArg, ph7_value **apArg) {
-  ph7_sqlite *pVm = (ph7_sqlite *)ph7_context_user_data(pCtx);
+  ph7_resource *pRes;
   PhSqliteDb *pDb;
   const char *zPath;
   int nPathLen;
@@ -291,36 +277,33 @@ static int PH8_sqlite3_open(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   }
   zPath = ph7_value_to_string(apArg[0], &nPathLen);
 
-  pDb = (PhSqliteDb *)PhSqliteAlloc(pVm, sizeof(PhSqliteDb));
-  if (pDb == NULL) {
+  pRes = ph7_resource_new(pCtx->pVm, sizeof(PhSqliteDb), PH8_SQLITE_DB_MAGIC, PhSqliteDbDestroy);
+  if (pRes == NULL) {
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  pDb->nMagic = PH8_SQLITE_DB_MAGIC;
-  pDb->pVm = pVm;
+  pDb = (PhSqliteDb *)ph7_resource_blob(pRes);
 
   iRc = sqlite3_open(zPath, &pDb->pDb);
   if (iRc != SQLITE_OK) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_WARNING, "Cannot open database: %s",
                                    pDb->pDb != NULL ? sqlite3_errmsg(pDb->pDb) : "out of memory");
-    if (pDb->pDb != NULL) {
-      sqlite3_close(pDb->pDb);
-    }
-    PhSqliteFree(pVm, pDb);
+    
+    ph7_resource_release(pCtx->pVm, pRes);
     ph7_result_bool(pCtx, 0);
+
     return PH7_OK;
   }
 
-  /* Register the connection, so it can be closed when the VM goes away */
-  pDb->pNext = pVm->pFirstDb;
-  pVm->pFirstDb = pDb;
 
-  ph7_result_resource(pCtx, pDb);
+  ph7_result_resource(pCtx, pRes);
   return PH7_OK;
 }
 
-/* bool sqlite3_close(resource $oDb) */
+/* bool sqlite3_close(resource $oDb)
+*/
 static int PH8_sqlite3_close(ph7_context *pCtx, int nArg, ph7_value **apArg) {
+
   PhSqliteDb *pDb;
 
   if (!PhSqliteCheckArgs(pCtx, nArg, 1, "sqlite3_close")) {
@@ -332,13 +315,16 @@ static int PH8_sqlite3_close(ph7_context *pCtx, int nArg, ph7_value **apArg) {
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  PhSqliteCloseDb(pDb);
+  /* Close it now (PhSqliteDbDestroy()). The resource lives while the script holds it */
+  ph7_resource_close(pCtx->pVm, ph7_value_to_resource(apArg[0]));
   ph7_result_bool(pCtx, 1);
   return PH7_OK;
 }
 
-/* bool sqlite3_exec(resource $oDb, string $zSql) */
+/* bool sqlite3_exec(resource $oDb, string $zSql)
+*/
 static int PH8_sqlite3_exec(ph7_context *pCtx, int nArg, ph7_value **apArg) {
+
   PhSqliteDb *pDb;
   const char *zSql;
   char *zErrMsg = NULL;
@@ -367,7 +353,8 @@ static int PH8_sqlite3_exec(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   return PH7_OK;
 }
 
-/* mixed sqlite3_query_single(resource $oDb, string $zSql): first column of the first row, null if no rows, false on error */
+/* mixed sqlite3_query_single(resource $oDb, string $zSql): first column of the first row, null if no rows, false on error
+*/
 static int PH8_sqlite3_query_single(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   PhSqliteDb *pDb;
   sqlite3_stmt *pStmt = NULL;
@@ -416,6 +403,7 @@ static int PH8_sqlite3_query_single(ph7_context *pCtx, int nArg, ph7_value **apA
 
 /* resource|false sqlite3_prepare(resource $oDb, string $zSql) */
 static int PH8_sqlite3_prepare(ph7_context *pCtx, int nArg, ph7_value **apArg) {
+  ph7_resource *pRes;
   PhSqliteDb *pDb;
   PhSqliteStmt *pStmt;
   const char *zSql;
@@ -433,34 +421,35 @@ static int PH8_sqlite3_prepare(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   }
   zSql = ph7_value_to_string(apArg[1], &nSqlLen);
 
-  pStmt = (PhSqliteStmt *)PhSqliteAlloc(pDb->pVm, sizeof(PhSqliteStmt));
-  if (pStmt == NULL) {
+  pRes = ph7_resource_new(pCtx->pVm, sizeof(PhSqliteStmt), PH8_SQLITE_STMT_MAGIC, PhSqliteStmtDestroy);
+  if (pRes == NULL) {
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  pStmt->nMagic = PH8_SQLITE_STMT_MAGIC;
-  pStmt->pOwner = pDb;
+  pStmt = (PhSqliteStmt *)ph7_resource_blob(pRes);
+  /* The statement keeps its connection alive */
+  pStmt->pOwnerRes = ph7_value_to_resource(apArg[0]);
+  ph7_resource_ref(pStmt->pOwnerRes);
   pStmt->iStepRc = SQLITE_DONE;
 
   iRc = sqlite3_prepare_v2(pDb->pDb, zSql, nSqlLen, &pStmt->pStmt, NULL);
   if (iRc != SQLITE_OK) {
     ph7_context_throw_error_format(pCtx, PH7_CTX_WARNING, "sqlite3_prepare(): %s", sqlite3_errmsg(pDb->pDb));
-    PhSqliteFree(pDb->pVm, pStmt);
+    /* The destructor drops the reference to the connection */
+    ph7_resource_release(pCtx->pVm, pRes);
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
 
-  /* Register the statement in its connection */
-  pStmt->pNext = pDb->pFirstStmt;
-  pDb->pFirstStmt = pStmt;
-
-  ph7_result_resource(pCtx, pStmt);
+  /* The result takes our reference */
+  ph7_result_resource(pCtx, pRes);
   return PH7_OK;
 }
 
-/* NOTE: the statement must be reset before binding; SQLite3Stmt::bindValue() does it, direct callers must call sqlite3_reset() first */
-
-/* bool sqlite3_bind_value(resource $oStmt, int|string $mParam, mixed $mValue [, int $iType]) */
+/* NOTE: the statement must be reset before binding;
+ * SQLite3Stmt::bindValue() does it, direct callers must call sqlite3_reset() first
+ * bool sqlite3_bind_value(resource $oStmt, int|string $mParam, mixed $mValue [, int $iType])
+ */
 static int PH8_sqlite3_bind_value(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   PhSqliteStmt *pStmt;
   int iParam;
@@ -498,7 +487,8 @@ static int PH8_sqlite3_bind_value(ph7_context *pCtx, int nArg, ph7_value **apArg
   return PH7_OK;
 }
 
-/* bool sqlite3_execute(resource $oStmt): restart the statement and make the first step */
+/* bool sqlite3_execute(resource $oStmt): restart the statement and make the first step
+*/
 static int PH8_sqlite3_execute(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   PhSqliteStmt *pStmt;
 
@@ -516,7 +506,7 @@ static int PH8_sqlite3_execute(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   pStmt->iStepRc = sqlite3_step(pStmt->pStmt);
 
   if (pStmt->iStepRc != SQLITE_ROW && pStmt->iStepRc != SQLITE_DONE) {
-    ph7_context_throw_error_format(pCtx, PH7_CTX_WARNING, "sqlite3_execute(): %s", sqlite3_errmsg(pStmt->pOwner->pDb));
+    ph7_context_throw_error_format(pCtx, PH7_CTX_WARNING, "sqlite3_execute(): %s", sqlite3_errmsg(PhSqliteStmtDb(pStmt)));
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
@@ -524,7 +514,8 @@ static int PH8_sqlite3_execute(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   return PH7_OK;
 }
 
-/* bool sqlite3_reset(resource $oStmt) */
+/* bool sqlite3_reset(resource $oStmt)
+*/
 static int PH8_sqlite3_reset(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   PhSqliteStmt *pStmt;
 
@@ -543,7 +534,8 @@ static int PH8_sqlite3_reset(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   return PH7_OK;
 }
 
-/* array|false sqlite3_fetch_array(resource $oStmt [, int $iMode = 3]) */
+/* array|false sqlite3_fetch_array(resource $oStmt [, int $iMode = 3])
+*/
 static int PH8_sqlite3_fetch_array(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   PhSqliteStmt *pStmt;
   ph7_value *pArray;
@@ -597,7 +589,8 @@ static int PH8_sqlite3_fetch_array(ph7_context *pCtx, int nArg, ph7_value **apAr
   return PH7_OK;
 }
 
-/* bool sqlite3_finalize(resource $oStmt) */
+/* bool sqlite3_finalize(resource $oStmt)
+*/
 static int PH8_sqlite3_finalize(ph7_context *pCtx, int nArg, ph7_value **apArg) {
   PhSqliteStmt *pStmt;
 
@@ -610,8 +603,8 @@ static int PH8_sqlite3_finalize(ph7_context *pCtx, int nArg, ph7_value **apArg) 
     ph7_result_bool(pCtx, 0);
     return PH7_OK;
   }
-  sqlite3_finalize(pStmt->pStmt);
-  pStmt->pStmt = NULL;
+  /* Finalize it now (PhSqliteStmtDestroy()). The resource lives while the script holds it */
+  ph7_resource_close(pCtx->pVm, ph7_value_to_resource(apArg[0]));
   ph7_result_bool(pCtx, 1);
   return PH7_OK;
 }
@@ -911,9 +904,8 @@ static void PH8_sqlite_const(ph7_value *pValue, void *pUserData) {
 
 /*
  * Register the wrapper in a VM. Call it right after the VM is created.
- * On success *ppState receives the state which must be passed to
- * PH8_sqlite_reset() when a script run finishes and before the VM is released.
- * (done in ph7_vm_release())
+ * On success *ppState receives the per-VM state (ph7_sqlite_reset() on it is a no-op now:
+ * the handles are closed by the resource destructors).
  */
 int ph7_sqlite_init(ph7_vm *pVm, ph7_sqlite **ppState) {
   ph7_sqlite *pState;
@@ -928,23 +920,27 @@ int ph7_sqlite_init(ph7_vm *pVm, ph7_sqlite **ppState) {
     return PH7_OK;
   }
 
-  pState = PhSqliteVmCreate(pVm);
+  pState = (ph7_sqlite *)SyMemBackendPoolAlloc(&pVm->sAllocator, sizeof(ph7_sqlite));
   if (pState == NULL) {
     return PH7_NOMEM;
   }
+  pState->pVm = pVm;
 
   for (nIndex = 0; nIndex < (int)(sizeof(aSqliteFuncs) / sizeof(aSqliteFuncs[0])); nIndex++) {
     iRc = ph7_create_function(pVm, aSqliteFuncs[nIndex].zName, aSqliteFuncs[nIndex].xFunc, pState);
     if (iRc != PH7_OK) {
-      PhSqliteFree(pState, pState);
+      SyMemBackendPoolFree(&pVm->sAllocator, pState);
       return iRc;
     }
   }
 
+  /* Unlike other extensions, SQLite3 has its constants as builtins;
+   * This is an experiment: to see if it is better that runtime constants
+   */
   for (nIndex = 0; nIndex < (int)(sizeof(aSqliteConsts) / sizeof(aSqliteConsts[0])); nIndex++) {
     iRc = ph7_create_constant(pVm, aSqliteConsts[nIndex].zName, PH8_sqlite_const, (void *)(size_t)aSqliteConsts[nIndex].nValue);
     if (iRc != PH7_OK) {
-      PhSqliteFree(pState, pState);
+      SyMemBackendPoolFree(&pVm->sAllocator, pState);
       return iRc;
     }
   }
