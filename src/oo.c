@@ -654,7 +654,7 @@ PH7_PRIVATE ph7_class_instance *PH7_CloneClassInstance(ph7_class_instance *pSrc)
   /* Return the cloned object */
   return pClone;
 }
-#define CLASS_INSTANCE_DESTROYED 0x001 /* Instance is released */
+
 /*
  * Release a class instance [i.e: Object in the PHP jargon] and invoke any defined destructor.
  * This routine is invoked as soon as there are no other references to a particular
@@ -665,12 +665,19 @@ static void PH7_ClassInstanceRelease(ph7_class_instance *pThis) {
   SyHashEntry *pEntry;
   ph7_class *pClass;
   ph7_vm *pVm;
+
   if (pThis->iFlags & CLASS_INSTANCE_DESTROYED) {
-    /*
-     * Already destroyed,return immediately.
-     * This could happend if someone perform unset($this) in the destructor body.
+    if ((pThis->iFlags & CLASS_INSTANCE_RESURRECTED) == 0) {
+      /*
+       * Destructor is running right now, return immediately.
+       * This could happend if someone perform unset($this) in the destructor body.
+       */
+      return;
+    }
+    /* Resurrected instance: the last stored reference is gone.
+     * The destructor was already called once, so now just free the memory
      */
-    return;
+    goto FreeInstance;
   }
   /* Mark as destroyed */
   pThis->iFlags |= CLASS_INSTANCE_DESTROYED;
@@ -680,13 +687,26 @@ static void PH7_ClassInstanceRelease(ph7_class_instance *pThis) {
   pDestr = PH7_ClassExtractMethod(pClass, "__destruct", sizeof("__destruct") - 1);
   if (pDestr) {
     /* Invoke the destructor */
-    
+
     pThis->iRef = 2; /* Prevent garbage collection */
 #if ADDREFLOG
     fprintf(stderr,"Before destructor, set fixed. pThis->iRef=%d , pThis=%p\n",pThis->iRef, pThis);
 #endif
     PH7_VmCallClassMethod(pVm, pThis, pDestr, 0, 0, 0);
+
+    if (pThis->iRef > 2) {
+      /* The destructor stored $this somewhere (e.g. $GLOBALS['x'] = $this, or see vm.c top comment regarding use($this) leak).
+       * Freeing the instance now will leave a dangling pointer, so we have to keep it alive
+       * Drop 2 (a guard see above)
+       */
+      pThis->iRef -= 2;
+      pThis->iFlags |= CLASS_INSTANCE_RESURRECTED;
+      PH7_VmThrowError(pVm, 0, PH7_CTX_WARNING, "'::__destruct()' stored a reference to $this, object is resurrected");
+      return;
+    }
   }
+FreeInstance:
+  pVm = pThis->pVm;
   /* Release non-static attributes */
   SyHashResetLoopCursor(&pThis->hAttr);
   while ((pEntry = SyHashGetNextEntry(&pThis->hAttr)) != 0) {

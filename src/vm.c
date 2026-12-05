@@ -1205,40 +1205,91 @@ PH7_PRIVATE ph7_value *VmReserveMemObj(ph7_vm *pVm, sxu32 *pIndex) {
 
 
 
-/* Destroy all class instances to initiate destructors. There are
- * some scenarios when class instances survive script termination. 
+/* Destroy all class instances to initiate destructors.
+ * There are scenarios when class instances survive script termination. 
  * Not a memory leak, because it will be all freed eventually on VM release, 
- * but destructors are not called. In embedded this may result in a locked resources/bus etc
- * so we are force destructors here by repeadetely unreferencing all class instances that are left
- * in a VM objects pool (pVm->aMemObj)
+ * but destructors are not called.
+ * 
+ * In embedded this may result in a locked resources/bus etc
+ * so we force destructors here for all class instances that are left
+ * in the VM objects pool (pVm->aMemObj)
  *
  */
 PH7_PRIVATE void PH7_VmPurgeRefcounted(ph7_vm *pVm) {
 
-  sxi32 Index, nKilled = 0, nRes = 0;
+  ph7_class_instance **apInstance;
+  ph7_class_instance *pInstance;
+  ph7_value *aSlot;
+  SySet aInstance;     /* uniqueue instances only; handle $a = $b = new C;!!! */
+  sxu32 nSlotCount, nSlot, nInstance;
+  sxi32 nKilled = 0, nRes = 0;
 
-  if (0 < (Index = SySetUsed(&pVm->aMemObj))) {
+  SySetInit(&aInstance, &pVm->sAllocator, sizeof(ph7_class_instance *));
 
-    ph7_value *pObj = (ph7_value *)SySetBasePtr(&pVm->aMemObj);
+  /* Pass 1: collect each instance ONCE and detach it from the slots.
+   * The same instance can sit in many slots ($a = $b = new X, arrays, properties).
+   * Slots are cleared without Unref: the instances are released in pass 2.
+   */
+  nSlotCount = SySetUsed(&pVm->aMemObj);
+  aSlot = (ph7_value *)SySetBasePtr(&pVm->aMemObj);
 
-    do {
-      
-      /* VM is being destroyed, but there are references to the object preventing its release
-       */
-      if ((pObj->iFlags & MEMOBJ_OBJ) != 0) {
+  for (nSlot = 0; nSlot < nSlotCount; nSlot++) {
 
-        while (((ph7_class_instance *)pObj->x.pOther)->iRef > 1)
-          PH7_ClassInstanceUnref(((ph7_class_instance *)pObj->x.pOther));
+    if ((aSlot[nSlot].iFlags & MEMOBJ_OBJ) == 0) {
+      continue;
+    }
 
-        PH7_MemObjRelease(pObj);
-        nKilled++;
-      } else if ((pObj->iFlags & MEMOBJ_RES) != 0) {
-        ph7_resource_close(pVm, (ph7_resource *)((ph7_class_instance *)pObj->x.pOther));
-        nRes++;
-      }
-      pObj++;
+    pInstance = (ph7_class_instance *)aSlot[nSlot].x.pOther;
 
-    } while (--Index);
+    if ((pInstance->iFlags & CLASS_INSTANCE_PURGING) == 0) {
+
+      pInstance->iFlags |= CLASS_INSTANCE_PURGING;
+      SySetPut(&aInstance, (const void *)&pInstance);
+
+    }
+
+    aSlot[nSlot].iFlags = MEMOBJ_NULL;   /* forget the pointer, no Unref */
+  }
+
+  /* Pass 2: release every instance exactly once.
+   * First give each instance a known count: 1 for all its (now cleared) slots + 1 hold,
+   * so a destructor touching another instance can not free it.
+   */
+  apInstance = (ph7_class_instance **)SySetBasePtr(&aInstance);
+
+  for (nInstance = 0; nInstance < SySetUsed(&aInstance); nInstance++) {
+
+    apInstance[nInstance]->iRef = 2;
+  }
+
+  for (nInstance = 0; nInstance < SySetUsed(&aInstance); nInstance++) {
+
+    pInstance = apInstance[nInstance];
+    pInstance->iRef -= 1;                 /* drop the hold */
+
+    if (pInstance->iRef < 1) {
+      pInstance->iRef = 1;                /* a stray Unref happened in some destructor */
+    }
+
+    PH7_ClassInstanceUnref(pInstance);    /* drop the slot reference: destructor + free */
+    nKilled++;
+  }
+
+  SySetRelease(&aInstance);
+
+  /* Pass 3: resources. Objects are gone
+   * Reread the slot array: destructors may have allocated new slots (SySet realloc).
+   */
+  nSlotCount = SySetUsed(&pVm->aMemObj);
+  aSlot = (ph7_value *)SySetBasePtr(&pVm->aMemObj);
+
+  for (nSlot = 0; nSlot < nSlotCount; nSlot++) {
+
+    if ((aSlot[nSlot].iFlags & MEMOBJ_RES) != 0) {
+      ph7_resource_close(pVm, (ph7_resource *)aSlot[nSlot].x.pOther);
+      nRes++;
+    }
+
   }
 
   if (nKilled + nRes) {
@@ -6568,6 +6619,9 @@ static sxi32 VmByteCodeExec(
                       }
                       /* Assume a null return value so that the program continue it's execution normally */
                       PH7_MemObjRelease(pTos);
+                      if (pThis) {
+                        PH7_ClassInstanceUnref(pThis);   /* balance op_call1/op_call2 iRef++ */
+                      }
                       break;
                     }
                   }

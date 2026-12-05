@@ -1415,8 +1415,12 @@ struct ph7_class_instance {
   ph7_class *pClass; /* Object is an instance of this class */
   SyHash hAttr;      /* Hashtable of active class members */
   sxi32 iRef;        /* Reference count */
-  sxi32 iFlags;      /* Control flags */
+  sxi32 iFlags;      /* Control flags: CLASS_INSTANCE_* */
 };
+/* ph7_class_instance.iFlags */
+#define CLASS_INSTANCE_DESTROYED   0x001 /* Destructor has been called (or is running) */
+#define CLASS_INSTANCE_RESURRECTED 0x002 /* Destructor has stored $this somewhere: memory is kept until the last reference */
+#define CLASS_INSTANCE_PURGING     0x004 /* Already collected by PH7_VmPurgeRefcounted() */
 /*
  * A single instruction of the virtual machine has an opcode
  * and as many as three operands.
