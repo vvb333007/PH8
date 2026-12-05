@@ -6267,22 +6267,7 @@ static sxi32 VmByteCodeExec(
                 SySetPut(&aArg, (const void *)&pArg); 
                 pArg++;
               }
-              if (pVm->bErrReport) {
-
-                ph7_vm_func_arg *pFuncArg;
-                sxu32 n;
-                n = SySetUsed(&aArg);
-                /* Emit a notice for missing arguments */
-                while (n < SySetUsed(&pCons->sFunc.aArgs)) {
-                  pFuncArg = (ph7_vm_func_arg *)SySetAt(&pCons->sFunc.aArgs, n);
-                  if (pFuncArg) {
-                    if (SySetUsed(&pFuncArg->aByteCode) < 1) {
-                      VmErrorFormat(pVm, PH7_CTX_NOTICE, "Missing constructor argument %u($%z) for class '%z'",                                    n + 1, &pFuncArg->sName, &pClass->sName);
-                    }
-                  }
-                  n++;
-                }
-              }
+              /* Missing constructor arguments are reported by OP_CALL */
               /* Exception propagation from the class constructor
                * rc == PH7_EXCEPTION --> Exception handled.
               */
@@ -6606,7 +6591,7 @@ static sxi32 VmByteCodeExec(
             }
             /* Extract the formal argument set */
             aFormalArg = (ph7_vm_func_arg *)SySetBasePtr(&pVmFunc->aArgs);
-           
+            
 
              /* Create a new VM frame  */
             // TODO: check if this frame leaks after exception
@@ -6662,12 +6647,24 @@ static sxi32 VmByteCodeExec(
               }
             }
             /* Push arguments in the local frame */
+            /* TODO: named arguments func(arg1: 10, arg7: 14) should be implemented somewhere here */
             n = 0;
             while (pArg < pTos) {
               if (n < SySetUsed(&pVmFunc->aArgs)) {
+
+                /* NULL values in position of a default argument are treated as no-values
+                 * This is wrong. If user has passed the value then default args must not be applied
+                 * I think the idea behind the code was to make this code possible:
+                 *
+                 * function test($a = 1, $b = 2, $c = 3) {}
+                 * test(); // all args are default
+                 * test(null, null, 7); // third arg is changed but first two are default values
+                 *
+                 * It is interesting but breaks the language semantics.
+                 */
+#if 0
                 if ((pArg->iFlags & MEMOBJ_NULL) && SySetUsed(&aFormalArg[n].aByteCode) > 0) {
-                  /* NULL values are redirected to default arguments */
-                  /* TODO: this is wrong. If user has passed the value then default args must not be applied*/
+                  fprintf(stderr,"NULL as an arg%d is treated as no-arg\r\n", n);
 
                   rc = VmLocalExec(pVm, &aFormalArg[n].aByteCode, pArg);
 
@@ -6677,6 +6674,7 @@ static sxi32 VmByteCodeExec(
                     VM_FATAL_GOTO("Unrecoverable: an exception in a default arg value (arg %d), in function %z\n", n, &pVmFunc->sName);
                   }
                 }
+#endif
                 /* Make sure the given arguments are of the correct type.
                  * 'callable' is not a real type, so it is checked here, as an argument attribute
                 */
@@ -6826,6 +6824,7 @@ static sxi32 VmByteCodeExec(
                 SySetPut(&pFrame->sArg, (const void *)&sArg);
               }
               PH7_MemObjRelease(pArg);
+              /* Pick next arg from the stack */
               pArg++;
               ++n;
             }
@@ -6873,6 +6872,13 @@ static sxi32 VmByteCodeExec(
                     xCast(pObj);
                   }
                 }
+              } else if (pVm->bErrReport) {
+                /* Required argument is not passed and has no default value:
+                 * the variable stays undefined inside the function body
+                 * TODO: display source file name and the line
+                 */
+                VmErrorFormat(pVm, PH7_CTX_NOTICE, "'%z()': missing argument #%u ('$%z')",
+                              &pVmFunc->sName, n + 1, &aFormalArg[n].sName);
               }
               ++n;
             }
@@ -6882,17 +6888,15 @@ static sxi32 VmByteCodeExec(
             PH7_MemObjRelease(pTos);
             pTos = &pTos[-pInstr->iP1];
             /* Allocate a new operand stack and evaluate the function body */
-            // TODO: CITO: pFrameStack leaks on exceptions
-            // TODO: CITO: A frame leaks on handled exception (frame is entered but not left)
+            // TODO: NOTSURE: pFrameStack leaks on exceptions
+            // TODO: NOTSURE: A frame leaks on handled exception (frame is entered but not left)
             pFrameStack = VmNewOperandStack(pVm, SySetUsed(&pVmFunc->aByteCode));
             if (pFrameStack == 0) {
-              /* Raise exception: Out of memory */
-              //VmErrorFormat(pVm, PH7_CTX_ERR, "PH7 is running out of memory while calling function '%z',NULL will be returned",                            &pVmFunc->sName);
 
               if (pInstr->iP1 > 0) {
                 VmPopOperand(&pTos, pInstr->iP1);
               }
-              VM_OOM_GOTO("Can not call a function ( out of memory )");
+              VM_OOM_GOTO("Can not create a frame stack (out of memory)");
               break;
             }
             if (pSelf) {
@@ -13596,6 +13600,7 @@ static void VmXMLEngineDestroy(ph7_vm *pVm, ph7_resource *pRes) {
   ph7_xml_engine *pEngine = (ph7_xml_engine *)ph7_resource_blob(pRes);
   ph7_value *pValue;
   sxu32 n;
+  //puts("Destroyd!");
   /* Release fields */
   SyBlobRelease(&pEngine->sErr);
   SyXMLParserRelease(&pEngine->sParser);
